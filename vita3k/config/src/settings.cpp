@@ -201,6 +201,9 @@ bool load_custom_config(Config::CurrentConfig &out, const fs::path &config_path,
         out.export_textures = gpu.attribute("export-textures").as_bool();
         out.export_as_png = gpu.attribute("export-as-png").as_bool();
         out.vblank_rate = gpu.attribute("vblank-rate").as_int(out.vblank_rate);
+        // odin3: a game set up with the FPS hack keeps its 60 fps
+        if (gpu.attribute("vblank-rate").empty() && gpu.attribute("fps-hack").as_bool())
+            out.vblank_rate = 120;
         out.shader_cache = gpu.attribute("shader-cache").as_bool(true);
         out.spirv_shader = gpu.attribute("spirv-shader").as_bool();
         out.texture_cache = gpu.attribute("texture-cache").as_bool(true);

@@ -111,6 +111,10 @@ static void update_members(Config &self, const YAML::Node &p_yaml_node) {
             : static_cast<int>(UPDATE_STARTUP_OFF);
     }
 
+    // odin3: the FPS hack became the vblank rate, 120 Hz gives a 30 fps game its 60 fps as the hack did
+    if (!p_yaml_node["vblank-rate"].IsDefined() && p_yaml_node["fps-hack"].IsDefined() && p_yaml_node["fps-hack"].as<bool>())
+        self.vblank_rate = 120;
+
     sync_update_preferences(self);
 #ifdef TRACY_ENABLE
     tracy_module_utils::cleanup(self.tracy_advanced_profiling_modules);

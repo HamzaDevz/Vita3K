@@ -761,8 +761,19 @@ private fun GpuSettingsSection(
                     onShowHelp = onShowHelp
                 )
             }
+            // odin3: the FPS hack is a 120 Hz vblank rate since upstream replaced it
+            SettingsSubsectionTitle(title = stringResource(R.string.settings_gpu_hacks))
+            SettingsToggleRow(
+                title = stringResource(R.string.settings_gpu_fps_hack),
+                checked = cfg.vblankRate >= 120,
+                onCheckedChange = { onUpdate { vblankRate = if (it) 120 else 60 } },
+                help = SettingsHelpEntry(
+                    title = stringResource(R.string.settings_gpu_fps_hack),
+                    body = stringResource(R.string.settings_gpu_fps_hack_desc)
+                ),
+                onShowHelp = onShowHelp
+            )
             if (!isPerApp && isVulkan && showTurboModeOption) {
-                SettingsSubsectionTitle(title = stringResource(R.string.settings_gpu_hacks))
                 SettingsToggleRow(
                     title = stringResource(R.string.settings_gpu_turbo_mode),
                     checked = cfg.turboMode,
