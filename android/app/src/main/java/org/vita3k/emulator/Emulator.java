@@ -11,6 +11,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.SystemClock;
 import android.util.Log;
+import android.util.SparseIntArray;
 import android.view.KeyEvent;
 import android.view.Surface;
 import android.view.ViewGroup;
@@ -102,6 +103,8 @@ public class Emulator extends SDLActivity
     private int lastTextInputType;
     private boolean hasLastTextInputState;
     private ImagePathResultCallback pendingImagePathCallback;
+    private final SparseIntArray exitComboHeld = new SparseIntArray();
+    private boolean exitingToFrontend;
 
     public static Intent createLaunchIntent(Context context, String titleId, String gameTitle) {
         Intent intent = new Intent(context, Emulator.class);
@@ -323,7 +326,40 @@ public class Emulator extends SDLActivity
             return true;
         }
 
+        if (handleExitCombo(event)) {
+            return true;
+        }
+
         return super.dispatchKeyEvent(event);
+    }
+
+    // Select+Start held together on one pad closes the game and goes back to the frontend that
+    // launched it (ES-DE), the same exit in every emulator of the console
+    private boolean handleExitCombo(KeyEvent event) {
+        final int bit;
+        if (event.getKeyCode() == KeyEvent.KEYCODE_BUTTON_SELECT) {
+            bit = 1;
+        } else if (event.getKeyCode() == KeyEvent.KEYCODE_BUTTON_START) {
+            bit = 2;
+        } else {
+            return false;
+        }
+        final int held = exitComboHeld.get(event.getDeviceId());
+        if (event.getAction() == KeyEvent.ACTION_UP) {
+            exitComboHeld.put(event.getDeviceId(), held & ~bit);
+            return false;
+        }
+        if (event.getAction() != KeyEvent.ACTION_DOWN || event.getRepeatCount() != 0) {
+            return false;
+        }
+        exitComboHeld.put(event.getDeviceId(), held | bit);
+        if ((held | bit) != 3 || exitingToFrontend) {
+            return false;
+        }
+        Log.i(TAG, "Select+Start: leaving the game");
+        exitingToFrontend = true;
+        requestNativeQuit();
+        return true;
     }
 
     @Keep
