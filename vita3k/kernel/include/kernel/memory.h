@@ -1,0 +1,247 @@
+// Vita3K emulator project
+// Copyright (C) 2026 Vita3K team
+//
+// This program is free software; you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation; either version 2 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License along
+// with this program; if not, write to the Free Software Foundation, Inc.,
+// 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+
+#pragma once
+
+#include <kernel/kernel_object.h>
+#include <kernel/types.h>
+
+#include <mem/util.h>
+
+struct MemState;
+
+#include <array>
+#include <bitset>
+#include <expected>
+#include <map>
+#include <mutex>
+#include <optional>
+#include <utility>
+
+struct KernelState;
+
+// Fields of a memory block type code
+// The memory attributes of its pages, from the ARM TEX, C and B bits, which the info calls report the
+// SCE_KERNEL_MEMORY_TYPE_NORMAL bits of as the memory type
+constexpr SceUInt32 MEMBLOCK_TYPE_MEMORY_ATTR_MASK = 0x0000FF00;
+constexpr SceUInt32 MEMBLOCK_TYPE_MEMORY_ATTR_SHIFT = 8;
+// What an app may do with it, which the info calls report as the access
+constexpr SceUInt32 MEMBLOCK_TYPE_USER_ACCESS_MASK = 0x000000F0;
+constexpr SceUInt32 MEMBLOCK_TYPE_USER_ACCESS_SHIFT = 4;
+
+// The access bits of a block, which the info calls report without execute
+constexpr SceUInt32 SCE_KERNEL_MEMORY_ACCESS_R = 0x04;
+constexpr SceUInt32 SCE_KERNEL_MEMORY_ACCESS_W = 0x02;
+constexpr SceUInt32 SCE_KERNEL_MEMORY_ACCESS_X = 0x01;
+
+// The unit of a block, of a CDRAM one and of a physically contiguous one. The size and the base of an
+// app's block are multiples of it.
+constexpr SceSize MEMBLOCK_UNIT = KiB(4);
+constexpr SceSize MEMBLOCK_CDRAM_UNIT = KiB(256);
+constexpr SceSize MEMBLOCK_PHYCONT_UNIT = MiB(1);
+
+// The most alignment a block gets from its size
+constexpr SceSize MEMBLOCK_SIZE_MAX_ALIGNMENT = MiB(1);
+
+// Fields of the code a memory block type stands for
+// The index of the user partition its blocks go in
+constexpr SceUInt32 MEMBLOCK_CODE_PARTITION_INDEX_SHIFT = 24;
+// The slot of the physical part its pages come from
+constexpr SceUInt32 MEMBLOCK_CODE_PHYMEMPART_SHIFT = 20;
+
+// Attributes of a memory block type
+// The find and info calls show its blocks to an app
+constexpr SceUInt32 MEMBLOCK_TYPE_ATTR_VISIBLE = 0x00000001;
+// Only with the tool DIP switch
+constexpr SceUInt32 MEMBLOCK_TYPE_ATTR_TOOL_ONLY = 0x00000020;
+// CDRAM, in 256 KiB units
+constexpr SceUInt32 MEMBLOCK_TYPE_ATTR_CDRAM = 0x00000080;
+// Whole MiB sections
+constexpr SceUInt32 MEMBLOCK_TYPE_ATTR_SECTION = 0x00080000;
+
+// A row of the memory block type table
+struct MemBlockTypeInfo {
+    SceKernelMemBlockType type;
+    SceUInt32 code;
+    SceUInt32 attr;
+    // The biggest alignment a block of the type may ask for
+    SceSize max_alignment;
+};
+
+// Returns the row of type, or null
+const MemBlockTypeInfo *find_type_info(SceKernelMemBlockType type);
+// Returns whether the find and info calls show blocks of the type to an app
+bool is_visible_type(SceKernelMemBlockType type);
+
+// Checks of an app's block, which return 0 or the error. The type check gives the type's row.
+SceInt32 check_user_type(SceKernelMemBlockType type, const MemBlockTypeInfo *&info);
+SceInt32 check_user_size(const MemBlockTypeInfo &info, SceSize size);
+SceInt32 check_user_alignment(const MemBlockTypeInfo &info, SceSize alignment);
+
+// The base address of each user partition
+constexpr Address USER_CDRAM_BASE = 0x60000000;
+constexpr Address USER_CDIALOG_NC_BASE = 0x68000000;
+constexpr Address USER_UNCACHE_BASE = 0x70000000;
+constexpr Address USER_IO_BASE = 0x80000000;
+constexpr Address USER_MAIN_BASE = 0x81000000;
+constexpr Address USER_CDIALOG_BASE = 0xD0000000;
+constexpr Address USER_SHARED_BASE = 0xE0000000;
+// The main partition runs up to the common dialog one
+constexpr SceSize USER_MAIN_SIZE = USER_CDIALOG_BASE - USER_MAIN_BASE;
+
+enum class PhyMemPart {
+    Game,
+    PhyCont,
+    GameCdram,
+    GameCDialog,
+    // Memory no free size of the app counts
+    Other,
+    Count,
+};
+
+// The bytes of an app's Game part before its title grows it
+constexpr SceSize GAME_PART_SIZE = MiB(256);
+
+// The PhyCont and GameCDialog parts an app's blocks take from
+constexpr SceSize PHYCONT_PART_SIZE = MiB(26);
+constexpr SceSize GAME_CDIALOG_PART_SIZE = MiB(9);
+
+// The GameCdram part, physical 0x20000000 to 0x27000000, which apps see from 0x61000000
+constexpr SceSize GAME_CDRAM_PART_SIZE = MiB(112);
+constexpr Address GAME_CDRAM_VBASE = 0x61000000;
+constexpr SceSize GAME_CDRAM_UNITS = GAME_CDRAM_PART_SIZE / MEMBLOCK_CDRAM_UNIT;
+
+// The memory types the info calls report
+constexpr SceUInt32 SCE_KERNEL_MEMORY_TYPE_NORMAL_NC = 0x80;
+constexpr SceUInt32 SCE_KERNEL_MEMORY_TYPE_NORMAL = 0xD0;
+
+// A memory block that guest code refers to by UID
+class MemBlock final : public WithClass<MemBlock, DLink> {
+public:
+    MemBlock(const char *name, SceKernelMemBlockType type, PhyMemPart part, Address vbase, SceSize size, SceSize extra_low)
+        : WithClass(name)
+        , type(type)
+        , part(part)
+        , vbase(vbase)
+        , size(size)
+        , extra_low(extra_low) {}
+
+    // The range above the extra low bytes, which has pages
+    Address mapped_base() const { return vbase + extra_low; }
+    SceSize mapped_size() const { return size - extra_low; }
+    // Returns what the info calls report.
+    SceKernelMemBlockInfo info() const;
+
+    const SceKernelMemBlockType type;
+    // The part its pages are charged to
+    const PhyMemPart part;
+    // The whole range, with the extra low bytes
+    const Address vbase;
+    const SceSize size;
+    // The bytes at the start that have no pages, like the guard page below a thread's stack
+    const SceSize extra_low;
+    // Guards the lock refs. The free holds it, so a lock ref is taken before the free or not at all.
+    std::mutex mutex;
+    // The lock refs kernel code holds on it, like the GPU driver's on a block registered with it.
+    // The app's free of a block with one gives BLOCK_IN_USE.
+    SceUInt16 lock_ref = 0;
+};
+
+using MemBlockRef = Ref<MemBlock>;
+
+// A lock ref on a memory block, given back when it goes
+class [[nodiscard]] MemBlockLock {
+public:
+    MemBlockLock(MemBlockLock &&) noexcept = default;
+    // The lock ref this one had goes with the other
+    MemBlockLock &operator=(MemBlockLock &&other) noexcept {
+        std::swap(ref, other.ref);
+        return *this;
+    }
+    ~MemBlockLock();
+
+    const MemBlockRef &block() const { return ref; }
+
+private:
+    friend std::expected<MemBlockLock, SceInt32> lock_block(KernelState &kernel, SceUID uid);
+    explicit MemBlockLock(MemBlockRef block)
+        : ref(std::move(block)) {}
+
+    MemBlockRef ref;
+};
+
+struct SysmemState {
+    std::mutex mutex;
+    // The blocks that own their pages, by base address
+    std::map<Address, MemBlockRef> blocks;
+
+    // The bytes the blocks take from each physical part
+    std::array<SceSize, static_cast<size_t>(PhyMemPart::Count)> part_used{};
+    // The bytes of the app's Game part
+    SceSize game_size = GAME_PART_SIZE;
+    // The GameCdram units the blocks hold
+    std::bitset<GAME_CDRAM_UNITS> game_cdram_units;
+
+    // The address space of each block for code, kept until sceKernelFreeMemBlockForVM
+    std::map<SceUID, SceSize> vm_blocks;
+    // The address space they take, of the 16 MiB they share
+    SceSize vm_space_used = 0;
+    bool vm_domain_open = false;
+
+    // Returns the block that holds addr, or null.
+    MemBlockRef find_containing(Address addr) const {
+        const auto it = blocks.upper_bound(addr);
+        if (it == blocks.begin())
+            return nullptr;
+        const MemBlockRef &block = std::prev(it)->second;
+        return addr - block->vbase < block->size ? block : nullptr;
+    }
+
+    // Returns the block at addr of exactly size bytes, or null.
+    MemBlockRef find_exact(Address addr, SceSize size) const {
+        const auto it = blocks.find(addr);
+        if (it == blocks.end() || it->second->size != size)
+            return nullptr;
+        return it->second;
+    }
+};
+
+// Allocates a block of the row's type of size bytes at fixed_base, or else at the lowest address of
+// its partition that fits, the first extra_low of them with no pages. The app has no UID for it until
+// open_block. Gives the error that stopped it.
+std::expected<MemBlockRef, SceInt32> alloc_block(MemState &mem, SysmemState &state, const char *name, const MemBlockTypeInfo &info, SceSize size, SceSize alignment, Address fixed_base, SceSize extra_low);
+// Allocates a block like alloc_block that its part never refuses, for a range the caller commits later
+std::expected<MemBlockRef, SceInt32> reserve_block(MemState &mem, SysmemState &state, const char *name, const MemBlockTypeInfo &info, SceSize size, Address fixed_base);
+// Allocates a USER_MAIN_R block of the shell in the shared partition, which takes nothing from the app
+MemBlockRef alloc_shared_block(MemState &mem, SysmemState &state, const char *name, SceSize size);
+// Gives the app a UID for a block
+void open_block(KernelState &kernel, SysmemState &state, const MemBlockRef &block);
+// Takes a lock ref on the block the app has this UID for, or gives the find's error
+std::expected<MemBlockLock, SceInt32> lock_block(KernelState &kernel, SceUID uid);
+// Frees a block the app has no UID for and its pages. Does nothing for a block freed already.
+void free_block(MemState &mem, SysmemState &state, const MemBlockRef &block);
+// Frees the block the app has this UID for and its pages. The UID goes even when a lock ref keeps
+// the block, which gives BLOCK_IN_USE.
+SceInt32 free_block_by_uid(KernelState &kernel, MemState &mem, SysmemState &state, SceUID uid, SceUID thread_id);
+// Takes size bytes from a part for kernel memory that has no block here, or gives NO_FREE_PHYSICAL_PAGE
+SceInt32 charge_part(SysmemState &state, PhyMemPart part, SceSize size);
+// Gives back what charge_part took
+void uncharge_part(SysmemState &state, PhyMemPart part, SceSize size);
+// Returns the free bytes of a part the free sizes report, with the state's mutex held
+SceSize free_size(const SysmemState &state, PhyMemPart part);
+// Finds the block with this UID, or gives INVALID_UID, or INVALID_UID_CLASS for another class or a thread
+std::expected<MemBlockRef, SceInt32> find_block(KernelState &kernel, SceUID uid);

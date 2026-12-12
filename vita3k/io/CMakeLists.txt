@@ -17,7 +17,7 @@ add_library(
 )
 
 target_include_directories(io PUBLIC include)
-target_link_libraries(io PUBLIC dirent rtc util kernel)
+target_link_libraries(io PUBLIC dirent mem rtc util kernel)
 
 # Built on demand: it still makes its threads with the pre-refactor ThreadState constructor
 option(VITA3K_IO_TTY_TESTS "Build the Android terminal read tests" OFF)

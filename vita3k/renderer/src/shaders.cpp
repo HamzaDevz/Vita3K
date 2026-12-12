@@ -26,10 +26,20 @@
 #include <util/fs.h>
 #include <util/log.h>
 
+#include <algorithm>
 #include <string>
 #include <vector>
 
 namespace renderer {
+
+Sha256Hash get_depth_variant_hash(const Sha256Hash &hash, bool replacement) {
+    if (!replacement)
+        return hash;
+    std::array<uint8_t, 33> key{};
+    std::copy(hash.begin(), hash.end(), key.begin());
+    key.back() = 1;
+    return sha256(key.data(), key.size());
+}
 
 bool get_shaders_cache_hashs(State &renderer) {
     const std::string hash_file_name = fmt::format("hashs-{}.dat", (renderer.current_backend == Backend::OpenGL) ? "gl" : "vk");
@@ -115,28 +125,6 @@ void save_shaders_cache_hashs(State &renderer, std::vector<ShadersHash> &shaders
     }
 }
 
-static bool load_shader(const fs::path &shader_name, char **destination, std::size_t &size_read) {
-    std::ifstream is(shader_name, std::ifstream::binary);
-    if (!is) {
-        return false;
-    }
-
-    is.seekg(0, std::ifstream::end);
-    size_read = is.tellg();
-    is.seekg(0);
-
-    if (size_read == 0) {
-        return false;
-    }
-
-    if (destination == nullptr) {
-        return true;
-    }
-
-    is.read(*destination, size_read);
-    return true;
-}
-
 static Sha256Hash get_shader_hash(const SceGxmProgram &program) {
     const Sha256Hash hash_bytes = sha256(&program, program.size);
     return hash_bytes;
@@ -144,22 +132,27 @@ static Sha256Hash get_shader_hash(const SceGxmProgram &program) {
 
 template <typename R>
 static R load_shader_generic(const fs::path &shader_path) {
-    std::size_t read_size = 0;
     R source;
+    std::ifstream is(shader_path, std::ifstream::binary | std::ifstream::ate);
+    if (!is)
+        return source;
 
-    if (load_shader(shader_path, nullptr, read_size)) {
-        source.resize((read_size + sizeof(typename R::value_type) - 1) / sizeof(typename R::value_type));
+    const auto end_pos = is.tellg();
+    if (end_pos <= 0)
+        return source;
 
-        char *dest_pointer = reinterpret_cast<char *>(source.data());
-        load_shader(shader_path, &dest_pointer, read_size);
-    }
+    const std::size_t read_size = static_cast<std::size_t>(end_pos);
+    source.resize((read_size + sizeof(typename R::value_type) - 1) / sizeof(typename R::value_type));
+    is.seekg(0, std::ifstream::beg);
+    if (!is.read(reinterpret_cast<char *>(source.data()), static_cast<std::streamsize>(read_size)))
+        source.clear();
 
     return source;
 }
 
 static shader::GeneratedShader load_shader_generic(shader::Target target, const SceGxmProgram &program, const FeatureState &features, const shader::Hints &hints, bool maskupdate, const fs::path &shader_cache_path, const fs::path &shaderlog_path, const char *shader_type_str, const std::string &shader_version, bool shader_cache) {
     // TODO: no need to recompute the hash here
-    const std::string hash_text = hex_string(get_shader_hash(program));
+    const std::string hash_text = hex_string(get_depth_variant_hash(get_shader_hash(program), hints.gl_depth_replacement));
     // Set Shader Hash with Version
     const std::string hash_hex_ver = fmt::format("{}-{}", shader_version, hash_text);
     const auto get_shader_path = [&](const char *ext) {

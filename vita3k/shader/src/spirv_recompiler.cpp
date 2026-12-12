@@ -105,7 +105,10 @@ struct TranslationState {
     spv::Id color_attachment_id = spv::NoResult;
     spv::Id color_attachment_raw_id = spv::NoResult;
     spv::Id mask_id = spv::NoResult;
+    bool mask_is_sampled = false;
     spv::Id frag_coord_id = spv::NoResult;
+    spv::Id window_depth_id = spv::NoResult;
+    spv::Id default_frag_depth_id = spv::NoResult;
     spv::Id render_info_id = spv::NoResult;
     std::vector<VarToReg> var_to_regs;
     std::vector<spv::Id> interfaces;
@@ -130,6 +133,16 @@ using VertexProgramOutputPropertiesMap = std::map<SceGxmVertexProgramOutputs, Ve
 
 static void discard_masked_fragments(spv::Builder &b, const TranslationState &translate_state);
 
+// the shader reads and writes gamma corrected surfaces through images, which do no sRGB conversion
+static spv::Id get_is_srgb(spv::Builder &b, const SpirvShaderParameters &parameters, const TranslationState &translate_state) {
+    if (translate_state.is_vulkan)
+        return parameters.is_srgb_constant;
+
+    // OpenGL has no specialization constant, the flag is in the render info block
+    const spv::Id is_srgb = utils::create_access_chain(b, spv::StorageClassUniform, translate_state.render_info_id, { b.makeIntConstant(FRAG_UNIFORM_is_srgb) });
+    return b.createBinOp(spv::OpFOrdGreaterThan, b.makeBoolType(), b.createLoad(is_srgb, spv::NoPrecision), b.makeFloatConstant(0.5f));
+}
+
 static spv::Id create_array_if_needed(spv::Builder &b, const spv::Id param_id, const Input &input, const uint32_t explicit_array_size = 0) {
     // disabled
     return param_id;
@@ -145,6 +158,7 @@ static spv::Id create_array_if_needed(spv::Builder &b, const spv::Id param_id, c
 static spv::Id get_type_basic(spv::Builder &b, const Input &input) {
     switch (input.type) {
         // clang-format off
+    case DataType::C10:
     case DataType::F16:
     case DataType::F32:
          return b.makeFloatType(32);
@@ -444,7 +458,7 @@ static void create_fragment_inputs(spv::Builder &b, SpirvShaderParameters &param
                 pa_dtype = DataType::F16;
             } else if (input_type == 0x10000000) {
                 pa_type = "fixed";
-                // TODO: Supply data type
+                pa_dtype = DataType::C10;
             } else if (input_type == 0x100000) {
                 if (input_id == 0xA000 || input_id == 0xB000) {
                     pa_type = "float";
@@ -468,6 +482,15 @@ static void create_fragment_inputs(spv::Builder &b, SpirvShaderParameters &param
             // TODO how about centroid?
             if (input_id == 0xD000) {
                 pa_iter_var = b.createLoad(translation_state.frag_coord_id, spv::NoPrecision);
+                if (translation_state.window_depth_id != spv::NoResult) {
+                    const auto window_depth = b.createLoad(translation_state.window_depth_id, spv::NoPrecision);
+                    const auto depth = b.createCompositeExtract(window_depth, f32, 0);
+                    const auto flag = b.createCompositeExtract(window_depth, f32, 1);
+                    const auto active = b.createBinOp(spv::OpFOrdGreaterThan, b.makeBoolType(), flag, b.makeFloatConstant(0.5f));
+                    const auto ordinary_depth = b.createCompositeExtract(pa_iter_var, f32, 2);
+                    const auto restored_depth = b.createTriOp(spv::OpSelect, f32, active, depth, ordinary_depth);
+                    pa_iter_var = b.createOp(spv::OpCompositeInsert, v4, { restored_depth, pa_iter_var, 2 });
+                }
 
                 // divide by the resolution multiplier
                 spv::Id res_multiplier = utils::create_access_chain(b, spv::StorageClassUniform, translation_state.render_info_id, { b.makeIntConstant(FRAG_UNIFORM_res_multiplier) });
@@ -692,19 +715,27 @@ static void create_fragment_inputs(spv::Builder &b, SpirvShaderParameters &param
     }
 
     if (features.use_mask_bit) {
-        const spv::Id mask = create_builtin_sampler(b, features, translation_state, "f_mask");
-        translation_state.mask_id = mask;
-
-        if (translation_state.is_vulkan) {
-            b.addDecoration(mask, spv::DecorationBinding, 1);
-            b.addDecoration(mask, spv::DecorationDescriptorSet, 1);
+        if (!translation_state.is_vulkan && !translation_state.is_target_glsl) {
+            // AMD reads zeros from storage images in OpenGL SPIR-V shaders, which discarded every fragment
+            const spv::Id mask = create_param_sampler(b, "f_mask", spv::Dim2D);
+            b.addDecoration(mask, spv::DecorationBinding, MASK_TEXTURE_SLOT_SAMPLER);
+            translation_state.mask_id = mask;
+            translation_state.mask_is_sampled = true;
         } else {
-            b.addDecoration(mask, spv::DecorationBinding, MASK_TEXTURE_SLOT_IMAGE);
+            const spv::Id mask = create_builtin_sampler(b, features, translation_state, "f_mask");
+            translation_state.mask_id = mask;
+
+            if (translation_state.is_vulkan) {
+                b.addDecoration(mask, spv::DecorationBinding, 1);
+                b.addDecoration(mask, spv::DecorationDescriptorSet, 1);
+            } else {
+                b.addDecoration(mask, spv::DecorationBinding, MASK_TEXTURE_SLOT_IMAGE);
+            }
         }
     }
 
     if (translation_state.is_vulkan && !translation_state.is_maskupdate) {
-        if (features.use_mask_bit)
+        if (features.use_mask_bit && (translation_state.hints->mask_test || translation_state.hints->masked_framebuffer_fetch))
             discard_masked_fragments(b, translation_state);
 
         if (program.is_frag_color_used() && features.should_use_shader_interlock())
@@ -796,7 +827,8 @@ static void create_fragment_inputs(spv::Builder &b, SpirvShaderParameters &param
                 }
                 translation_state.color_attachment_raw_id = color_attachment_raw;
 
-                spv::Id load_normal_cond = b.createBinOp(spv::OpFOrdLessThan, b.makeBoolType(), utils::create_access_chain(b, spv::StorageClassPrivate, translation_state.render_info_id, { b.makeIntConstant(FRAG_UNIFORM_use_raw_image) }), b.makeFloatConstant(0.5f));
+                const spv::Id use_raw_image = utils::create_access_chain(b, spv::StorageClassUniform, translation_state.render_info_id, { b.makeIntConstant(FRAG_UNIFORM_use_raw_image) });
+                spv::Id load_normal_cond = b.createBinOp(spv::OpFOrdLessThan, b.makeBoolType(), b.createLoad(use_raw_image, spv::NoPrecision), b.makeFloatConstant(0.5f));
                 spv::Builder::If cond_builder(load_normal_cond, spv::SelectionControlMaskNone, b);
 
                 source = b.createOp(spv::OpImageRead, v4, { b.createLoad(color_attachment, spv::NoPrecision), current_coord });
@@ -814,10 +846,10 @@ static void create_fragment_inputs(spv::Builder &b, SpirvShaderParameters &param
                 source = b.createOp(spv::OpImageRead, v4, { b.createLoad(color_attachment, spv::NoPrecision), current_coord });
                 b.setPrecision(source, precision);
 
-                if (translation_state.is_vulkan) {
+                {
                     const spv::Id old_source = source;
                     // if (is_srgb)
-                    spv::Builder::If cond_builder(parameters.is_srgb_constant, spv::SelectionControlMaskNone, b);
+                    spv::Builder::If cond_builder(get_is_srgb(b, parameters, translation_state), spv::SelectionControlMaskNone, b);
 
                     // perform gamma correction:
                     // source.xyz = pow(source.xyz, vec3(2.2));
@@ -1021,7 +1053,7 @@ static SpirvShaderParameters create_parameters(spv::Builder &b, const SceGxmProg
 
     if (program_type == SceGxmProgramType::Vertex) {
         // Create the default reg uniform buffer
-        std::vector<spv::Id> uniform_composition = { v4, f32, f32, f32, f32, f32 };
+        std::vector<spv::Id> uniform_composition = { v4, f32, f32, f32, f32, f32, f32 };
         if (uniform_buffer_count > 0)
             uniform_composition.push_back(buffer_addresses_type);
         if (uniform_texture_count > 0) {
@@ -1045,6 +1077,7 @@ static SpirvShaderParameters create_parameters(spv::Builder &b, const SceGxmProg
         ADD_VERT_UNIFORM_MEMBER(screen_height);
         ADD_VERT_UNIFORM_MEMBER(z_offset);
         ADD_VERT_UNIFORM_MEMBER(z_scale);
+        ADD_VERT_UNIFORM_MEMBER(unclamped_depth);
 
 #undef ADD_VERT_UNIFORM_MEMBER
 #define ADD_EXT_UNIFORM_MEMBER(name)                                                                                                                                                \
@@ -1070,7 +1103,7 @@ static SpirvShaderParameters create_parameters(spv::Builder &b, const SceGxmProg
     }
 
     if (program_type == SceGxmProgramType::Fragment) {
-        std::vector<spv::Id> uniform_composition = { f32, f32, f32, f32, f32 };
+        std::vector<spv::Id> uniform_composition = { f32, f32, f32, f32, f32, f32, f32, b.makeUintType(32) };
         if (uniform_buffer_count > 0)
             uniform_composition.push_back(buffer_addresses_type);
         if (uniform_texture_count > 0) {
@@ -1094,6 +1127,9 @@ static SpirvShaderParameters create_parameters(spv::Builder &b, const SceGxmProg
         ADD_FRAG_UNIFORM_MEMBER(writing_mask);
         ADD_FRAG_UNIFORM_MEMBER(use_raw_image);
         ADD_FRAG_UNIFORM_MEMBER(res_multiplier);
+        ADD_FRAG_UNIFORM_MEMBER(is_srgb);
+        ADD_FRAG_UNIFORM_MEMBER(surface_lod);
+        ADD_FRAG_UNIFORM_MEMBER(surface_mask);
 
 #undef ADD_FRAG_UNIFORM_MEMBER
         // the resolution multiplier does not require a high precision
@@ -1454,8 +1490,15 @@ static SpirvShaderParameters create_parameters(spv::Builder &b, const SceGxmProg
         }
     }
 
-    if (translation_state.is_fragment)
+    if (translation_state.is_fragment) {
         create_fragment_inputs(b, spv_params, utils, features, translation_state, texture_queries, samplers, program);
+        spv_params.frag_coord_id = translation_state.frag_coord_id;
+#ifdef __ANDROID__
+        spv_params.use_surface_lod = translation_state.is_vulkan;
+#else
+        spv_params.use_surface_lod = true;
+#endif
+    }
 
     return spv_params;
 }
@@ -1476,7 +1519,14 @@ static void discard_masked_fragments(spv::Builder &b, const TranslationState &tr
 
     spv::Id sampled_type = b.makeFloatType(32);
     spv::Id v4 = b.makeVectorType(sampled_type, 4);
-    spv::Id texel = b.createOp(spv::OpImageRead, v4, { b.createLoad(translate_state.mask_id, spv::NoPrecision), current_coord });
+    spv::Id texel;
+    if (translate_state.mask_is_sampled) {
+        const spv::Id image_type = b.makeImageType(sampled_type, spv::Dim2D, false, false, false, 1, spv::ImageFormatUnknown);
+        const spv::Id image = b.createUnaryOp(spv::OpImage, image_type, b.createLoad(translate_state.mask_id, spv::NoPrecision));
+        texel = b.createOp(spv::OpImageFetch, v4, { { true, image }, { true, current_coord }, { false, spv::ImageOperandsLodMask }, { true, b.makeIntConstant(0) } });
+    } else {
+        texel = b.createOp(spv::OpImageRead, v4, { b.createLoad(translate_state.mask_id, spv::NoPrecision), current_coord });
+    }
     spv::Id rezero = b.makeFloatConstant(0.5f);
     spv::Id zero = b.makeCompositeConstant(v4, { rezero, rezero, rezero, rezero });
     spv::Id pred = b.createOp(spv::OpFOrdLessThan, b.makeVectorType(b.makeBoolType(), 4), { texel, zero });
@@ -1665,10 +1715,10 @@ static spv::Function *make_frag_finalize_function(spv::Builder &b, const SpirvSh
         spv::Id translated_id = b.createUnaryOp(spv::OpConvertFToS, b.makeVectorType(signed_i32, 4), coord_id);
         translated_id = b.createOp(spv::OpVectorShuffle, b.makeVectorType(signed_i32, 2), { { true, translated_id }, { true, translated_id }, { false, 0 }, { false, 1 } });
 
-        if (translate_state.is_vulkan) {
+        {
             spv::Id old_color = color;
             // if (is_srgb)
-            spv::Builder::If cond_builder(parameters.is_srgb_constant, spv::SelectionControlMaskNone, b);
+            spv::Builder::If cond_builder(get_is_srgb(b, parameters, translate_state), spv::SelectionControlMaskNone, b);
 
             // perform inverse gamma correction:
             // color.xyz = pow(color.xyz, vec3(1/2.2));
@@ -1686,8 +1736,6 @@ static spv::Function *make_frag_finalize_function(spv::Builder &b, const SpirvSh
             cond_builder.makeBeginElse();
             b.createNoResultOp(spv::OpImageWrite, { b.createLoad(translate_state.color_attachment_id, spv::NoPrecision), translated_id, old_color });
             cond_builder.makeEndIf();
-        } else {
-            b.createNoResultOp(spv::OpImageWrite, { b.createLoad(translate_state.color_attachment_id, spv::NoPrecision), translated_id, color });
         }
 
         if (features.preserve_f16_nan_as_u16) {
@@ -1735,6 +1783,10 @@ static spv::Function *make_vert_finalize_function(spv::Builder &b, const SpirvSh
         spv::NoPrecision, b.makeVoidType(), "vert_output_finalize", {}, {},
         decorations, &vert_fin_block);
 
+    if (translation_state.window_depth_id != spv::NoResult) {
+        const auto zero = b.makeFloatConstant(0.0f);
+        b.createStore(b.makeCompositeConstant(b.makeVectorType(b.makeFloatType(32), 2), { zero, zero }), translation_state.window_depth_id);
+    }
     gxp::GxmVertexOutputTexCoordInfos coord_infos = {};
     SceGxmVertexProgramOutputs vertex_outputs = gxp::get_vertex_outputs(program, &coord_infos);
 
@@ -1831,7 +1883,7 @@ static spv::Function *make_vert_finalize_function(spv::Builder &b, const SpirvSh
                     screen_scale = b.makeCompositeConstant(v4, { two, two, one, one });
                     screen_offset = b.makeCompositeConstant(v4, { neg_one, neg_one, zero, zero });
                 } else {
-                    screen_scale = b.makeCompositeConstant(v4, { two, neg_two, two, two });
+                    screen_scale = b.makeCompositeConstant(v4, { two, neg_two, one, one });
                     screen_offset = b.makeCompositeConstant(v4, { neg_one, one, zero, zero });
                 }
 
@@ -1850,6 +1902,12 @@ static spv::Function *make_vert_finalize_function(spv::Builder &b, const SpirvSh
                 spv::Id o_val2 = b.createBinOp(spv::OpFMul, v4, o_val, scale);
                 o_val2 = b.createBinOp(spv::OpFAdd, v4, o_val2, screen_offset);
 
+                // Window X/Y bypass perspective division on the Vita. Encode them
+                // in host clip space while retaining W for varying interpolation.
+                const spv::Id position_w = b.createCompositeExtract(o_val, f32, 3);
+                const spv::Id homogeneous_scale = b.createCompositeConstruct(v4, { position_w, position_w, one, one });
+                o_val2 = b.createBinOp(spv::OpFMul, v4, o_val2, homogeneous_scale);
+
                 // on vulkan this is done using the viewport directly
                 if (!translation_state.is_vulkan && translation_state.render_info_id != spv::NoResult) {
                     spv::Id flip_vec_id = utils::create_access_chain(b, spv::StorageClassUniform, translation_state.render_info_id, { b.makeIntConstant(VERT_UNIFORM_viewport_flip) });
@@ -1859,12 +1917,31 @@ static spv::Function *make_vert_finalize_function(spv::Builder &b, const SpirvSh
 
                 b.createStore(o_val2, out_var);
 
-                // Note: Depth range and user clip planes are ineffective in this mode
-                // However, that can't be directly translated, so we just gonna set it to w here
+                // Viewport-disabled vertices already contain window-space depth.
+                // Forcing them to the far plane hides screen-space UI behind
+                // previously rendered geometry even when the guest supplied Z=0.
+                // Vita DF32 surfaces retain depths above 1. When the renderer
+                // can disable depth clipping, keep that range in host clip space.
+                // Other paths retain the normalized-depth fallback.
                 spv::Id z_ref = utils::create_access_chain(b, spv::StorageClassOutput, out_var, { b.makeIntConstant(2) });
                 spv::Id w_ref = utils::create_access_chain(b, spv::StorageClassOutput, out_var, { b.makeIntConstant(3) });
-
-                b.createStore(b.createLoad(w_ref, spv::NoPrecision), z_ref);
+                spv::Id window_depth = b.createCompositeExtract(o_val, f32, 2);
+                const spv::Id unclamped_ref = utils::create_access_chain(b, spv::StorageClassUniform, translation_state.render_info_id, { b.makeIntConstant(VERT_UNIFORM_unclamped_depth) });
+                const spv::Id unclamped = b.createBinOp(spv::OpFOrdGreaterThan, b.makeBoolType(), b.createLoad(unclamped_ref, spv::NoPrecision), zero);
+                const spv::Id nonnegative_depth = b.createBuiltinCall(f32, utils.std_builtins, GLSLstd450FMax, { window_depth, zero });
+                const spv::Id normalized_depth = b.createBuiltinCall(f32, utils.std_builtins, GLSLstd450FClamp, { window_depth, zero, one });
+                window_depth = b.createTriOp(spv::OpSelect, f32, unclamped, nonnegative_depth, normalized_depth);
+                if (!translation_state.is_vulkan) {
+                    if (translation_state.window_depth_id != spv::NoResult) {
+                        const auto active = b.createTriOp(spv::OpSelect, f32, unclamped, one, zero);
+                        b.createStore(b.createCompositeConstruct(b.makeVectorType(f32, 2), { window_depth, active }), translation_state.window_depth_id);
+                        // Avoid homogeneous clipping; the fragment shader restores window Z.
+                        window_depth = b.createTriOp(spv::OpSelect, f32, unclamped, zero, normalized_depth);
+                    }
+                    window_depth = b.createBinOp(spv::OpFSub, f32, b.createBinOp(spv::OpFMul, f32, window_depth, two), one);
+                }
+                const spv::Id clip_depth = b.createBinOp(spv::OpFMul, f32, window_depth, b.createLoad(w_ref, spv::NoPrecision));
+                b.createStore(clip_depth, z_ref);
 
                 cond_builder.makeBeginElse();
 
@@ -1940,7 +2017,7 @@ static spv::Function *make_vert_finalize_function(spv::Builder &b, const SpirvSh
     return vert_fin_func;
 }
 
-static spv::Function *make_frag_initialize_function(spv::Builder &b, TranslationState &translate_state) {
+static spv::Function *make_frag_initialize_function(spv::Builder &b, TranslationState &translate_state, bool discard_disabled_side) {
     std::vector<std::vector<spv::Decoration>> decorations;
 
     spv::Block *frag_init_block;
@@ -1949,6 +2026,22 @@ static spv::Function *make_frag_initialize_function(spv::Builder &b, Translation
     spv::Function *frag_init_func = b.makeFunctionEntry(
         spv::NoPrecision, b.makeVoidType(), "frag_init", {}, {},
         decorations, &frag_init_block);
+
+    if (translate_state.default_frag_depth_id != spv::NoResult) {
+        const auto f32 = b.makeFloatType(32);
+        const auto value = b.createLoad(translate_state.window_depth_id, spv::NoPrecision);
+        const auto depth = b.createCompositeExtract(value, f32, 0);
+        const auto flag = b.createCompositeExtract(value, f32, 1);
+        const auto active = b.createBinOp(spv::OpFOrdGreaterThan, b.makeBoolType(), flag, b.makeFloatConstant(0.5f));
+        const auto ordinary_depth = b.createCompositeExtract(b.createLoad(translate_state.frag_coord_id, spv::NoPrecision), f32, 2);
+        b.createStore(b.createTriOp(spv::OpSelect, f32, active, depth, ordinary_depth), translate_state.default_frag_depth_id);
+    }
+
+    if (!discard_disabled_side) {
+        b.makeReturn(false);
+        b.setBuildPoint(last_build_point);
+        return frag_init_func;
+    }
 
     // Note! We use CCW as Front face, however we invert the coordinates so the front face is actually CW, identical to GXM (GXM also has front-face as CW)
     spv::Id booltype = b.makeBoolType();
@@ -2083,13 +2176,30 @@ static SpirvCode convert_gxp_to_spirv_impl(const SceGxmProgram &program, const s
         }
     }
 
+    if (!translation_state.is_maskupdate) {
+        const bool early_depth = program.is_fragment() && program.is_frag_color_used() && features.should_use_shader_interlock();
+        if (!translation_state.is_vulkan && translation_state.hints->gl_depth_replacement && !early_depth) {
+            const auto storage = program.is_fragment() ? spv::StorageClassInput : spv::StorageClassOutput;
+            translation_state.window_depth_id = b.createVariable(spv::NoPrecision, storage, b.makeVectorType(b.makeFloatType(32), 2), "v_WindowDepth");
+            // Game varyings occupy locations 1..13; position and point size are built-ins.
+            b.addDecoration(translation_state.window_depth_id, spv::DecorationLocation, 15);
+            b.addDecoration(translation_state.window_depth_id, spv::DecorationNoPerspective);
+            translation_state.interfaces.push_back(translation_state.window_depth_id);
+            if (program.is_fragment()) {
+                translation_state.default_frag_depth_id = b.createVariable(spv::NoPrecision, spv::StorageClassOutput, b.makeFloatType(32), "gl_FragDepth");
+                b.addDecoration(translation_state.default_frag_depth_id, spv::DecorationBuiltIn, spv::BuiltInFragDepth);
+            }
+        }
+    }
+
     // Generate parameters
     SpirvShaderParameters parameters = create_parameters(b, program, utils, features, translation_state, program_type, texture_queries);
+    parameters.default_frag_depth_id = translation_state.default_frag_depth_id;
 
     if (!translation_state.is_maskupdate) {
         if (program.is_fragment()) {
-            if (!translation_state.is_vulkan)
-                begin_hook_func = make_frag_initialize_function(b, translation_state);
+            if (!translation_state.is_vulkan && (features.discard_disabled_side || translation_state.default_frag_depth_id != spv::NoResult))
+                begin_hook_func = make_frag_initialize_function(b, translation_state, features.discard_disabled_side);
 
             end_hook_func = make_frag_finalize_function(b, parameters, program, utils, features, translation_state);
         } else {
@@ -2211,6 +2321,7 @@ static spv::ImageFormat translate_color_format(const SceGxmColorBaseFormat forma
         return spv::ImageFormat::ImageFormatRgba8Snorm;
 
     case SCE_GXM_COLOR_BASE_FORMAT_F16F16F16F16:
+    case SCE_GXM_COLOR_BASE_FORMAT_U2F10F10F10:
         return spv::ImageFormat::ImageFormatRgba16f;
 
     case SCE_GXM_COLOR_BASE_FORMAT_U2U10U10U10:

@@ -82,7 +82,8 @@ enum struct Filter : int {
     BILINEAR = 1 << 1,
     BICUBIC = 1 << 2,
     FXAA = 1 << 3,
-    FSR = 1 << 4
+    SMAA = 1 << 4,
+    FSR = 1 << 5,
 };
 
 struct State {
@@ -103,6 +104,9 @@ struct State {
     bool stretch_the_display_area;
     bool fullscreen_hd_res_pixel_perfect;
     bool fullscreen = false;
+
+    // The rectangle a frame of the given aspect fills in a drawable of width by height
+    DisplayRect display_rect(float aspect, uint32_t width, uint32_t height) const;
 
     Context *context;
 
@@ -129,11 +133,18 @@ struct State {
     std::atomic<int> pending_vsync{ -1 };
 
     std::unique_ptr<std::thread> render_thread;
+    // Set by the render loop itself, so that other threads can tell whether they are on it without
+    // reading render_thread, which is assigned after the loop starts
+    std::atomic<std::thread::id> render_thread_id{};
     std::atomic<bool> render_abort{ false };
+    // work that needs the render thread's GL context, requested from other threads
+    std::mutex render_tasks_mutex;
+    std::vector<std::function<void()>> render_tasks;
+    // lets the batch loop hand over to the render loop, which runs the tasks
+    std::atomic<bool> render_tasks_pending{ false };
 
     std::vector<ShadersHash> precompile_queue;
     bool precompile_requested = false;
-    std::atomic<bool> precompile_complete{ false };
     int precompile_progress = 0;
     int precompile_total = 0;
     std::string precompile_bg_path;
@@ -215,6 +226,14 @@ struct State {
     }
     virtual void set_turbo_mode(bool set) {}
 #endif
+
+    // Surface readbacks may complete after later commands; anything observing guest memory must complete them first
+    virtual bool has_pending_readbacks() const {
+        return false;
+    }
+    virtual void complete_readbacks(MemState &mem, bool wait) {}
+    virtual void complete_readbacks_overlapping(MemState &mem, Address begin, Address end) {}
+
     virtual uint32_t get_gpu_version() {
         return 0;
     }
@@ -222,6 +241,16 @@ struct State {
     virtual std::string_view get_gpu_name() = 0;
 
     virtual void precompile_shader(const ShadersHash &hash) = 0;
+    virtual void precompile_shaders(const std::vector<ShadersHash> &hashes, const std::function<void(int)> &on_progress) {
+        int done = 0;
+        for (const ShadersHash &hash : hashes) {
+            if (render_abort.load(std::memory_order_relaxed))
+                break;
+            precompile_shader(hash);
+            if (on_progress)
+                on_progress(++done);
+        }
+    }
     virtual void preclose_action() = 0;
 
     virtual ~State() = default;

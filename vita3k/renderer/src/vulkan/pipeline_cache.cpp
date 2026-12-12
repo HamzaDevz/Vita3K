@@ -17,6 +17,7 @@
 
 #include <renderer/vulkan/pipeline_cache.h>
 
+#include <renderer/vulkan/functions.h>
 #include <renderer/vulkan/gxm_to_vulkan.h>
 #include <renderer/vulkan/state.h>
 #include <renderer/vulkan/types.h>
@@ -26,6 +27,7 @@
 #include <renderer/shaders.h>
 #include <shader/spirv_recompiler.h>
 
+#include <util/align.h>
 #include <util/fs.h>
 #include <util/log.h>
 
@@ -37,6 +39,8 @@
 // with a known size
 #define XXH_INLINE_ALL
 #include <xxhash.h>
+
+#include <algorithm>
 
 namespace renderer::vulkan {
 
@@ -283,6 +287,18 @@ void PipelineCache::set_async_compilation(bool enable) {
                 thread.join();
         }
         worker_threads.clear();
+
+        // requests enqueued after the stop instructions were never compiled
+        CompileRequest *left;
+        while (pipeline_compile_queue.try_dequeue(left)) {
+            if (left == nullptr)
+                continue;
+            // back to "in the cache but not compiled" so the sentinel is neither destroyed nor looked up
+            *left->pipeline = nullptr;
+            left->vertex_program_gxm->compile_threads_on.fetch_sub(1, std::memory_order_release);
+            left->fragment_program_gxm->compile_threads_on.fetch_sub(1, std::memory_order_release);
+            delete left;
+        }
     }
 }
 
@@ -402,6 +418,9 @@ void PipelineCache::cleanup() {
         for (auto &[hash, shader] : masked_fetch_shaders)
             state.device.destroy(shader);
         masked_fetch_shaders.clear();
+        for (auto &[hash, shader] : mask_test_shaders)
+            state.device.destroy(shader);
+        mask_test_shaders.clear();
         state.device.destroy(mask_test_shader);
         mask_test_shader = nullptr;
     }
@@ -468,9 +487,17 @@ static const uint32_t spec_data[4][2] = {
 static const vk::SpecializationInfo spec_infos[4] = { SPEC_INFO(0), SPEC_INFO(1), SPEC_INFO(2), SPEC_INFO(3) };
 #undef SPEC_INFO
 
+static bool manifest_lists(VKState &state, std::mutex &shaders_mutex, const Sha256Hash &hash) {
+    std::lock_guard<std::mutex> guard(shaders_mutex);
+    return std::ranges::any_of(state.shaders_cache_hashs, [&hash](const ShadersHash &entry) {
+        return entry.vert == hash || entry.frag == hash;
+    });
+}
+
 vk::PipelineShaderStageCreateInfo PipelineCache::retrieve_shader(const SceGxmProgram *program, const Sha256Hash &hash, bool is_vertex, bool maskupdate, MemState &mem, const shader::Hints &hints, bool is_srgb, bool is_ufloat_target) {
     const vk::ShaderModule shader_compiling = std::bit_cast<vk::ShaderModule>(~0ULL);
     const bool masked_fetch = !is_vertex && hints.masked_framebuffer_fetch;
+    const bool mask_test = !is_vertex && !masked_fetch && hints.mask_test;
 
     // entries for specialization constants a shader does not declare are ignored
     const vk::SpecializationInfo *spec_info = nullptr;
@@ -484,7 +511,7 @@ vk::PipelineShaderStageCreateInfo PipelineCache::retrieve_shader(const SceGxmPro
     {
         // look if it is in the cache
         std::unique_lock<std::mutex> lock(shaders_mutex);
-        auto &cache = masked_fetch ? masked_fetch_shaders : shaders;
+        auto &cache = masked_fetch ? masked_fetch_shaders : (mask_test ? mask_test_shaders : shaders);
         shader_module = &cache.insert({ hash, nullptr }).first->second;
         if (*shader_module == shader_compiling) {
             // another thread is compiling the same exact shader at the same time
@@ -501,7 +528,9 @@ vk::PipelineShaderStageCreateInfo PipelineCache::retrieve_shader(const SceGxmPro
             *shader_module = shader_compiling;
     }
 
-    if (*shader_module == shader_compiling && !masked_fetch) {
+    const bool listed = manifest_lists(state, shaders_mutex, hash);
+
+    if (*shader_module == shader_compiling && !masked_fetch && !mask_test && listed) {
         precompile_shader(hash, false);
     }
 
@@ -523,8 +552,8 @@ vk::PipelineShaderStageCreateInfo PipelineCache::retrieve_shader(const SceGxmPro
     auto features = state.features;
     if (masked_fetch)
         features.direct_fragcolor = true;
-    const std::string version = masked_fetch ? shader_version + "-masked-fetch1" : shader_version;
-    shader::usse::SpirvCode source = load_spirv_shader(*program, features, true, hints, maskupdate, state.shaders_path, state.shaders_log_path, version, true);
+    const std::string version = masked_fetch ? shader_version + "-masked-fetch1" : (mask_test ? shader_version + "-mask1" : shader_version);
+    shader::usse::SpirvCode source = load_spirv_shader(*program, features, true, hints, maskupdate, state.shaders_path, state.shaders_log_path, version, listed);
 
     vk::ShaderModuleCreateInfo shader_info{
         .codeSize = sizeof(uint32_t) * source.size(),
@@ -532,7 +561,7 @@ vk::PipelineShaderStageCreateInfo PipelineCache::retrieve_shader(const SceGxmPro
     };
 
     *shader_module = state.device.createShaderModule(shader_info);
-    if (!masked_fetch) {
+    if (!masked_fetch && !mask_test) {
         std::lock_guard<std::mutex> guard(shaders_mutex);
         // Save shader cache hashes
         // vertex and fragment shaders are not linked together so no need to associate them
@@ -754,6 +783,16 @@ vk::PipelineVertexInputStateCreateInfo PipelineCache::get_vertex_input_state(con
     VertexProgram *vkvert = vertex_program.renderer_data.get();
 
     uint32_t used_streams = 0;
+    uint32_t repacked_streams = 0;
+    std::array<std::vector<uint32_t>, SCE_GXM_MAX_VERTEX_STREAMS> repacked_offsets;
+    std::array<uint32_t, SCE_GXM_MAX_VERTEX_STREAMS> repacked_strides{};
+    // with memory mapping the guest buffer is read in place and cannot be repacked
+    if (!state.features.enable_memory_mapping) {
+        for (uint32_t stream_index = 0; stream_index < vertex_program.streams.size() && stream_index < SCE_GXM_MAX_VERTEX_STREAMS; stream_index++) {
+            if (get_repacked_stream_layout(vertex_program, stream_index, repacked_offsets[stream_index], repacked_strides[stream_index]))
+                repacked_streams |= (1 << stream_index);
+        }
+    }
 
     for (const SceGxmVertexAttribute &attribute : vertex_program.attributes) {
         if (!vkvert->attribute_infos.contains(attribute.regIndex))
@@ -823,12 +862,15 @@ vk::PipelineVertexInputStateCreateInfo PipelineCache::get_vertex_input_state(con
             }
         }
 
+        uint32_t offset = attribute.offset;
+        if (repacked_streams & (1 << attribute.streamIndex))
+            offset = repacked_offsets[attribute.streamIndex][&attribute - vertex_program.attributes.data()];
         for (uint32_t i = 0; i < array_size; i++) {
             attr_descr.push_back(vk::VertexInputAttributeDescription{
                 .location = info.location + i,
                 .binding = attribute.streamIndex,
                 .format = format,
-                .offset = attribute.offset + i * array_element_size });
+                .offset = offset + i * array_element_size });
         }
     }
 
@@ -840,11 +882,13 @@ vk::PipelineVertexInputStateCreateInfo PipelineCache::get_vertex_input_state(con
 
         const bool is_instanced = gxm::is_stream_instancing(static_cast<SceGxmIndexSource>(stream.indexSource));
 
+        uint32_t stride = stream.stride;
 #ifdef __APPLE__
-        const uint32_t stride = align(stream.stride, 4);
-#else
-        const uint32_t stride = stream.stride;
+        // Metal only allows multiples of 4. The streams that are read were repacked to such a layout
+        stride = align(stride, 4);
 #endif
+        if (repacked_streams & (1 << stream_index))
+            stride = repacked_strides[stream_index];
         binding_descr.push_back(vk::VertexInputBindingDescription{
             .binding = stream_index,
             .stride = stride,
@@ -906,7 +950,8 @@ vk::Pipeline PipelineCache::compile_pipeline(SceGxmPrimitiveType type, vk::Rende
     const bool is_fragment_disabled = !maskupdate && (record.front_side_fragment_program_mode == SCE_GXM_FRAGMENT_PROGRAM_DISABLED || gxm_fragment_shader->has_no_effect());
     const vk::PipelineShaderStageCreateInfo vertex_shader = retrieve_shader(vertex_program_gxm.program.get(mem), vertex_program.hash, true, false, mem, hints);
     vk::PipelineShaderStageCreateInfo fragment_shader;
-    if (is_fragment_disabled && state.features.use_mask_bit) {
+    const bool test_mask = state.features.use_mask_bit && hints.mask_test;
+    if (is_fragment_disabled && test_mask) {
         const std::lock_guard<std::mutex> lock(shaders_mutex);
         if (!mask_test_shader) {
             const auto code = shader::create_mask_test_shader();
@@ -927,7 +972,7 @@ vk::Pipeline PipelineCache::compile_pipeline(SceGxmPrimitiveType type, vk::Rende
     }
     const vk::PipelineShaderStageCreateInfo shader_stages[] = { vertex_shader, fragment_shader };
     // Depth-only draws still need the mask test before depth/stencil updates.
-    const uint32_t shader_stage_count = is_fragment_disabled && !state.features.use_mask_bit ? 1U : 2U;
+    const uint32_t shader_stage_count = is_fragment_disabled && !test_mask ? 1U : 2U;
 
     const vk::PipelineInputAssemblyStateCreateInfo input_assembly{
         .topology = translate_primitive(type)
@@ -937,7 +982,11 @@ vk::Pipeline PipelineCache::compile_pipeline(SceGxmPrimitiveType type, vk::Rende
 
     const bool use_shader_interlock = !maskupdate && !is_fragment_disabled && !hints.masked_framebuffer_fetch && state.features.support_shader_interlock && gxm_fragment_shader->is_frag_color_used();
 
+    const vk::PipelineRasterizationDepthClipStateCreateInfoEXT depth_clip{
+        .depthClipEnable = !record.unclamped_depth
+    };
     const vk::PipelineRasterizationStateCreateInfo rasterizer{
+        .pNext = state.support_unclamped_depth ? &depth_clip : nullptr,
         .polygonMode = translate_polygon_mode(record.front_polygon_mode),
         .cullMode = translate_cull_mode(record.cull_mode),
         // front face is always counter clockwise
@@ -971,8 +1020,9 @@ vk::Pipeline PipelineCache::compile_pipeline(SceGxmPrimitiveType type, vk::Rende
             .colorWriteMask = vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG | vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA
         };
         color_blending.setAttachments(blending);
-    } else if (is_fragment_disabled || frag_has_no_output || use_shader_interlock) {
+    } else if (is_fragment_disabled || frag_has_no_output || use_shader_interlock || record.skip_color_output) {
         // The write mask must be empty as the lack of a fragment shader results in undefined values
+        // (or nothing can observe the color, in which case the fragment shader can be skipped)
         static const vk::PipelineColorBlendAttachmentState blending = {
             .blendEnable = VK_FALSE,
             .colorWriteMask = vk::ColorComponentFlags()
@@ -1050,6 +1100,8 @@ vk::Pipeline PipelineCache::retrieve_pipeline(VKContext &context, SceGxmPrimitiv
     uint64_t key = XXH3_64bits(&record, record_pipeline_len);
     if (context.shader_hints.masked_framebuffer_fetch)
         key ^= 0x7e46a312b5c098dfULL;
+    if (context.shader_hints.mask_test)
+        key ^= 0x3c6ef372fe94f82bULL;
 
     // add the hash of the blending
     SceGxmFragmentProgram &fragment_program_gxm = *record.fragment_program.get(mem);
@@ -1095,7 +1147,7 @@ vk::Pipeline PipelineCache::retrieve_pipeline(VKContext &context, SceGxmPrimitiv
     context.shader_hints.attributes = &vertex_program_gxm.attributes;
 
     // note: the flag can_use_deferred_compilation is not considered here because it causes way too many false positives
-    const bool compile_pipeline_async = !maskupdate && !context.shader_hints.masked_framebuffer_fetch && !already_in_cache && consider_for_async && use_async_compilation;
+    const bool compile_pipeline_async = !maskupdate && !context.shader_hints.masked_framebuffer_fetch && !context.shader_hints.mask_test && !already_in_cache && consider_for_async && use_async_compilation;
 
     if (compile_pipeline_async) {
         // create the pipeline compile request
@@ -1143,6 +1195,9 @@ vk::ShaderModule PipelineCache::precompile_shader(const Sha256Hash &hash, bool s
     }
 
     if (!fs::exists(state.shaders_path) || fs::is_empty(state.shaders_path))
+        return nullptr;
+
+    if (!manifest_lists(state, shaders_mutex, hash))
         return nullptr;
 
     Sha256Hash shader_hash;
