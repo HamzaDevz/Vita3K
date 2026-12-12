@@ -85,7 +85,7 @@ jobs:
           exit $status
 
       - name: Submodules
-        if: steps.up.outputs.merge != 'none'
+        if: steps.up.outputs.merge != 'none' && true
         run: git submodule update --init --recursive --jobs 8
 
       - name: Free disk space
@@ -139,6 +139,7 @@ jobs:
           CMAKE_CXX_COMPILER_LAUNCHER: ccache
         run: |
           set -euo pipefail
+          touch "$RUNNER_TEMP/stamp"
           export VCPKG_ROOT=/usr/local/share/vcpkg VCPKG_DEFAULT_BINARY_CACHE=$HOME/.vcpkg-bincache
           mkdir -p "$VCPKG_DEFAULT_BINARY_CACHE"
           bash .ci/setup-android.sh
