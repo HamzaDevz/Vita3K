@@ -414,8 +414,9 @@ void VKSurfaceCache::init_color_surface_image(vkutil::Image &image, bool storage
     const bool need_mutable_rgba8 = (image.format == vk::Format::eR8G8B8A8Unorm || image.format == vk::Format::eR8G8B8A8Srgb);
     // 64-bit surfaces may be read back through an R32G32_UINT view by the typeless
     // reinterpret compute pass (any 64-bit format is in the same compatibility class),
-    // which also needs a mutable format.
-    const bool need_mutable_64bit = (vk::blockSize(image.format) == 8);
+    // which also needs a mutable format. That pass only runs above x1, and the stock Adreno
+    // driver returns garbage to the framebuffer fetch of a mutable 64-bit attachment.
+    const bool need_mutable_64bit = state.res_multiplier != 1.0f && vk::blockSize(image.format) == 8;
     const bool need_mutable = need_mutable_rgba8 || need_mutable_64bit;
     const vk::ImageCreateFlags image_create_flags = need_mutable ? vk::ImageCreateFlagBits::eMutableFormat : vk::ImageCreateFlags();
     const void *image_info_pNext = nullptr;
