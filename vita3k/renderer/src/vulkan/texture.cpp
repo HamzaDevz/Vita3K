@@ -110,9 +110,13 @@ void sync_texture(VKContext &context, MemState &mem, std::size_t index, SceGxmTe
 
     TextureViewport texture_viewport{};
 
+    // linear strided textures use the mag filter as the min filter too
+    const bool point_sampled = (texture.mag_filter == SCE_GXM_TEXTURE_FILTER_POINT)
+        && ((texture.texture_type() == SCE_GXM_TEXTURE_LINEAR_STRIDED) || (texture.min_filter == SCE_GXM_TEXTURE_FILTER_POINT));
+
     if (renderer::texture::convert_base_texture_format_to_base_color_format(base_format, format_target_of_texture)) {
         // try to retrieve it from the color surface cache
-        lookup_result = context.state.surface_cache.retrieve_color_surface_as_texture(texture, format_target_of_texture, &texture_viewport);
+        lookup_result = context.state.surface_cache.retrieve_color_surface_as_texture(texture, format_target_of_texture, &texture_viewport, point_sampled);
     }
 
     bool is_depth_surface = false;
@@ -123,9 +127,18 @@ void sync_texture(VKContext &context, MemState &mem, std::size_t index, SceGxmTe
         is_depth_surface = lookup_result.has_value();
     }
 
+    if (!is_vertex) {
+        const uint32_t bit = 1U << index;
+        if (lookup_result.has_value() && lookup_result->has_mipmaps)
+            context.curr_frag_ublock.base_block.surface_mask |= bit;
+        else
+            context.curr_frag_ublock.base_block.surface_mask &= ~bit;
+    }
+
     if (lookup_result.has_value()) {
         // get the sampler now
-        context.state.texture_cache.cache_and_bind_sampler(texture, is_depth_surface);
+        // surfaces have a single level
+        context.state.texture_cache.cache_and_bind_sampler(texture, is_depth_surface, false);
     } else {
         context.state.texture_cache.cache_and_bind_texture(texture, mem);
         auto &image = context.state.texture_cache.current_texture->texture;
@@ -184,7 +197,7 @@ void VKTextureCache::prepare_staging_buffer(bool is_configure) {
     // if we are not using the previous buffer, we wait if the buffer was used at least once,
     // less than MAX_FRAMES_RENDERING frames ago and we have not yet waited for its fence
     const bool need_wait = !use_previous_buffer
-        && is_frame_timestamp_in_flight(staging_buffer->frame_timestamp, context->frame_timestamp)
+        && is_frame_timestamp_in_flight(staging_buffer->frame_timestamp, state.frame_timestamp)
         && staging_buffer->scene_timestamp > last_waited_scene;
     const vk::Fence current_fence = context->next_fence;
 
@@ -198,7 +211,10 @@ void VKTextureCache::prepare_staging_buffer(bool is_configure) {
 
             vk::SubmitInfo submit_info{};
             submit_info.setCommandBuffers(context->cmdbuffers_to_submit);
-            state.general_queue.submit(submit_info, current_fence);
+            {
+                std::lock_guard<std::mutex> lock(state.queue_mutex);
+                state.general_queue.submit(submit_info, current_fence);
+            }
             context->cmdbuffers_to_submit.clear();
 
             auto result = state.device.waitForFences(current_fence, VK_TRUE, std::numeric_limits<uint64_t>::max());
@@ -236,7 +252,7 @@ void VKTextureCache::prepare_staging_buffer(bool is_configure) {
     cmd_buffer = context->prerender_cmd;
     if (!use_previous_buffer) {
         staging_buffer->scene_timestamp = current_scene_timestamp;
-        staging_buffer->frame_timestamp = context->frame_timestamp;
+        staging_buffer->frame_timestamp = state.frame_timestamp;
         staging_buffer->waiting_fence = current_fence;
         staging_buffer->used_so_far = 0;
 
@@ -301,6 +317,10 @@ bool VKTextureCache::init(const bool hashless_texture_cache, const fs::path &tex
     const vk::FormatProperties astc_support = state.physical_device.getFormatProperties(vk::Format::eAstc4x4SrgbBlock);
     support_astc = static_cast<bool>(astc_support.optimalTilingFeatures & vk::FormatFeatureFlagBits::eSampledImage);
 
+    // check for ETC2 support (ETC1 is a subset of ETC2)
+    const vk::FormatProperties etc_support = state.physical_device.getFormatProperties(vk::Format::eEtc2R8G8B8UnormBlock);
+    support_etc = static_cast<bool>(etc_support.optimalTilingFeatures & vk::FormatFeatureFlagBits::eSampledImage);
+
     return true;
 }
 
@@ -325,6 +345,8 @@ static vk::Format linear_to_srgb(const vk::Format format) {
         return vk::Format::eBc3SrgbBlock;
     case vk::Format::eBc7UnormBlock:
         return vk::Format::eBc7SrgbBlock;
+    case vk::Format::eEtc2R8G8B8UnormBlock:
+        return vk::Format::eEtc2R8G8B8SrgbBlock;
     default: {
         LOG_WARN_ONCE("Trying to use gamma correction with non-compatible format {}", vk::to_string(format));
         return format;
@@ -382,6 +404,9 @@ void VKTextureCache::configure_texture(const SceGxmTexture &gxm_texture) {
     if (gxm::is_bcn_format(base_format) && !support_dxt)
         // texture will be decompressed
         vk_format = bcn_to_rgba8(vk_format);
+    if (gxm::is_etc_format(base_format) && !support_etc)
+        // texture will be decompressed
+        vk_format = vk::Format::eR8G8B8A8Unorm;
     if (gxm_texture.gamma_mode)
         vk_format = linear_to_srgb(vk_format);
 
@@ -392,6 +417,9 @@ void VKTextureCache::configure_texture(const SceGxmTexture &gxm_texture) {
         // using mips, the overall memory needed will be 4/3 of the base memory
         // round up to 3/2
         memory_needed += memory_needed / 2;
+    if (mip_count > 1 && vk::texelsPerBlock(vk_format) > 1)
+        // the smallest mips still take one whole block, which the estimate above does not cover for small textures
+        memory_needed += 2 * vk::blockSize(vk_format);
     if (is_cube)
         memory_needed *= 6;
     current_texture->memory_needed = align(memory_needed, 16);
@@ -496,7 +524,7 @@ void VKTextureCache::upload_texture_impl(SceGxmTextureBaseFormat base_format, ui
 
     vk::DeviceSize upload_size;
     uint32_t buffer_height = height;
-    if (gxm::is_bcn_format(base_format)) {
+    if (gxm::is_bcn_format(base_format) || (gxm::is_etc_format(base_format) && support_etc)) {
         upload_size = renderer::texture::get_compressed_size(base_format, pixels_per_stride, height);
         pixels_per_stride = align(pixels_per_stride, 4);
         buffer_height = align(buffer_height, 4);
@@ -552,7 +580,7 @@ void VKTextureCache::upload_done() {
     is_texture_transfer_ready = false;
 }
 
-void VKTextureCache::configure_sampler(size_t index, const SceGxmTexture &texture, bool no_linear) {
+void VKTextureCache::configure_sampler(size_t index, const SceGxmTexture &texture, bool no_linear, bool has_mipmaps) {
     vk::Sampler &sampler = samplers[index];
     if (sampler) {
         // the previous one has not been used for a while, we can destroy it
@@ -589,8 +617,9 @@ void VKTextureCache::configure_sampler(size_t index, const SceGxmTexture &textur
         .unnormalizedCoordinates = VK_FALSE,
     };
 
-    // when using nearest filter, disable anisotropy as the pixels can contain data other than color
-    sampler_info.anisotropyEnable = (anisotropic_filtering > 1) && (sampler_info.magFilter != vk::Filter::eNearest || sampler_info.minFilter != vk::Filter::eNearest);
+    // textures that are point-sampled or have no mipmaps (lookup tables...) can contain data other than color
+    sampler_info.anisotropyEnable = (anisotropic_filtering > 1) && (sampler_info.magFilter != vk::Filter::eNearest || sampler_info.minFilter != vk::Filter::eNearest)
+        && has_mipmaps;
 
     sampler = state.device.createSampler(sampler_info);
 }

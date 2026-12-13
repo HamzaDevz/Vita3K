@@ -25,10 +25,10 @@
 
 #include <module/module.h>
 
-#include <cpu/functions.h>
+#include <cpu/state.h>
+#include <kernel/memory.h>
 #include <kernel/state.h>
 #include <mem/functions.h>
-#include <modules/sysmem_state.h>
 #include <util/align.h>
 #include <util/log.h>
 #include <util/tracy.h>
@@ -55,17 +55,14 @@ struct KuKernelExceptionHandlerOpt {
     uint32_t size;
 };
 
-// Page fault callback that triggers an abort handler if one is registered.
-// Called from signal handler context — must be signal-safe.
-// Sets abort_pending on the current thread's CPU and halts execution so
-// run_loop can invoke the ARM exception handler.
+// Page fault callback, called from a signal handler. It notes the abort on this host thread's CPU and
+// halts it, so the thread runs the registered abort handler, if any.
 static bool abort_aware_fault_callback(Address fault_addr, bool write, Address range_start, uint32_t range_size) {
     CPUState *cpu = get_current_cpu_state();
     if (cpu) {
         cpu->abort_fault_addr.store(fault_addr);
-        cpu->abort_is_write.store(write);
         cpu->abort_pending.store(true);
-        stop(*cpu); // HaltExecution — signal-safe (atomic only)
+        cpu->request_stop(); // Only sets an atomic, so it is signal safe
     }
     return true;
 }
@@ -92,8 +89,8 @@ EXPORT(int, kuKernelMemProtect, Ptr<void> addr, SceSize len, uint32_t prot) {
 
     if (perm == MemPerm::None || perm == MemPerm::ReadOnly) {
         // Use add_protect so fault handler can catch violations gracefully.
-        // If an exception handler is registered, the fault callback will
-        // halt the CPU and let run_loop invoke the ARM handler.
+        // If an exception handler is registered, the fault callback halts
+        // the CPU and the thread then runs the ARM handler.
         const Address va = addr.address();
         add_protect(emuenv.mem, va, len, perm, [va, len](Address fault_addr, bool write) {
             return abort_aware_fault_callback(fault_addr, write, va, len);
@@ -108,39 +105,27 @@ EXPORT(int, kuKernelMemProtect, Ptr<void> addr, SceSize len, uint32_t prot) {
     return 0;
 }
 
-// kuKernelMemReserve — reserve virtual address space.
-// On real Vita, this allocates virtual address space without physical backing.
-// In Vita3K, we allocate real memory immediately (no lazy allocation).
+// Makes a block of the type at the address addr holds, or anywhere in its partition for NULL, and
+// writes its base to addr
 EXPORT(SceUID, kuKernelMemReserve, Ptr<Ptr<void>> addr, SceSize size, SceKernelMemBlockType memBlockType) {
     TRACY_FUNC(kuKernelMemReserve, addr, size, memBlockType);
     if (!addr)
         return RET_ERROR(SCE_KERNEL_ERROR_INVALID_ARGUMENT);
+    const MemBlockTypeInfo *info = find_type_info(memBlockType);
+    if (!info)
+        return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_MEMBLOCK_TYPE);
 
     auto &mem = emuenv.mem;
     const auto state = emuenv.kernel.obj_store.get<SysmemState>();
-    const auto guard = std::lock_guard<std::mutex>(state->mutex);
-
-    Address requested_addr = (*addr.get(mem)).address();
-    Address allocated_addr;
-
-    if (requested_addr) {
-        allocated_addr = alloc_at(mem, requested_addr, size, "kubridge_reserve");
-    } else {
-        allocated_addr = alloc(mem, size, "kubridge_reserve");
-    }
-
-    if (!allocated_addr)
-        return RET_ERROR(SCE_KERNEL_ERROR_NO_MEMORY);
-
-    // Store the allocated address back
-    *addr.get(mem) = Ptr<void>(allocated_addr);
-
-    // Track it like any other memory block
-    const SceUID uid = add_block(*state, "kubridge_reserve", memBlockType, allocated_addr, size);
+    const auto block = reserve_block(mem, *state, "kubridge_reserve", *info, size, (*addr.get(mem)).address());
+    if (!block)
+        return RET_ERROR(block.error());
+    open_block(emuenv.kernel, *state, *block);
+    *addr.get(mem) = Ptr<void>((*block)->vbase);
 
     LOG_DEBUG("kuKernelMemReserve: addr=0x{:08X} size={} type=0x{:08X} uid=0x{:08X}",
-        allocated_addr, size, static_cast<uint32_t>(memBlockType), uid);
-    return uid;
+        (*block)->vbase, size, static_cast<uint32_t>(memBlockType), (*block)->uid);
+    return (*block)->uid;
 }
 
 // kuKernelMemCommit — commit physical pages to a reserved range.
@@ -194,15 +179,15 @@ EXPORT(int, kuKernelMemDecommit, Ptr<void> addr, SceSize len) {
 
 // kuKernelRegisterExceptionHandler — register user-mode exception handler.
 // On real Vita, kubridge hooks ARM exception vectors (DABT/PABT/UNDEF).
-// In Vita3K, we store the handler address and invoke it from run_loop
-// when a page fault triggers an abort via the add_protect callback.
+// In Vita3K, we store the handler address and the thread calls it when
+// a page fault from the add_protect callback notes an abort.
 EXPORT(int, kuKernelRegisterExceptionHandler, uint32_t exceptionType,
     Ptr<void> pHandler, Ptr<Ptr<void>> pOldHandler, Ptr<KuKernelExceptionHandlerOpt> pOpt) {
     TRACY_FUNC(kuKernelRegisterExceptionHandler, exceptionType, pHandler, pOldHandler, pOpt);
     if (exceptionType >= KernelState::EXCEPTION_HANDLER_MAX)
         return RET_ERROR(SCE_KERNEL_ERROR_INVALID_ARGUMENT);
 
-    // Only DABT (type 0) is currently dispatched from run_loop.
+    // Only DABT (type 0) is currently dispatched.
     // PABT (1) and UNDEF (2) are stored but never fired.
     if (exceptionType != 0)
         LOG_WARN("kuKernelRegisterExceptionHandler: type={} stored but not yet dispatched (only DABT=0 is)",

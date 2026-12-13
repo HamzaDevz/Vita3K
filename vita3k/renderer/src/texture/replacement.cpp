@@ -76,6 +76,8 @@ void TextureCache::set_replacement_state(bool import_textures, bool export_textu
         queue_item.content.hash = 0;
         queue_item.content.dirty = true;
     }
+    // and rehash them on their next bind, even within the current generation
+    invalidate_hashes();
 
     refresh_available_textures();
 }
@@ -604,6 +606,11 @@ void TextureCache::import_done() {
     }
 }
 
+void TextureCache::free_dds_descriptor() {
+    delete dds_descriptor;
+    dds_descriptor = nullptr;
+}
+
 void TextureCache::refresh_available_textures() {
     if (import_folder.empty() || export_folder.empty())
         return;
@@ -800,6 +807,7 @@ static ddspp::DXGIFormat gxm_to_dxgi(const SceGxmTextureBaseFormat format) {
     case SCE_GXM_TEXTURE_BASE_FORMAT_PVRT4BPP:
     case SCE_GXM_TEXTURE_BASE_FORMAT_PVRTII2BPP:
     case SCE_GXM_TEXTURE_BASE_FORMAT_PVRTII4BPP:
+    case SCE_GXM_TEXTURE_BASE_FORMAT_ETC1:
     case SCE_GXM_TEXTURE_BASE_FORMAT_U8U8U8:
         return R8G8B8A8_UNORM;
     case SCE_GXM_TEXTURE_BASE_FORMAT_S8S8S8S8:

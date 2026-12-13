@@ -544,7 +544,6 @@ void ScreenRenderer::swap_window() {
     // The present only releases its wait semaphore once the same image is acquired again: index it by image
     submit_info.setSignalSemaphores(image_ready_semaphores[swapchain_image_idx]);
     submit_info.setCommandBuffers(current_cmd_buffer);
-    state.general_queue.submit(submit_info, fences[swapchain_image_idx]);
 
     // then present the surface
     vk::PresentInfoKHR present_info{
@@ -555,7 +554,12 @@ void ScreenRenderer::swap_window() {
         .pImageIndices = &swapchain_image_idx,
     };
 
-    auto result = state.general_queue.presentKHR(&present_info);
+    vk::Result result;
+    {
+        std::lock_guard<std::mutex> lock(state.queue_mutex);
+        state.general_queue.submit(submit_info, fences[swapchain_image_idx]);
+        result = state.general_queue.presentKHR(&present_info);
+    }
     if (result == vk::Result::eSuboptimalKHR) {
         need_rebuild = !surface_matches_window_size();
     } else if (result == vk::Result::eErrorOutOfDateKHR || result == vk::Result::eErrorSurfaceLostKHR) {
@@ -584,7 +588,9 @@ void ScreenRenderer::set_filter(const std::string_view &filter) {
             this->filter = std::make_unique<BilinearScreenFilter>(*this);
         } else
             this->filter = std::make_unique<FSRScreenFilter>(*this);
-    } else if (filter == "FXAA")
+    } else if (filter == "SMAA")
+        this->filter = std::make_unique<SMAAScreenFilter>(*this);
+    else if (filter == "FXAA")
         this->filter = std::make_unique<FXAAScreenFilter>(*this);
     else if (filter == "Bicubic")
         this->filter = std::make_unique<BicubicScreenFilter>(*this);
@@ -685,8 +691,7 @@ void ScreenRenderer::create_surface_image() {
     vita_surface.resize(swapchain_size);
 
     vk::BufferCreateInfo buffer_info{
-        // make sure it is big enough
-        .size = 1024 * 720 * sizeof(uint32_t),
+        .size = STAGING_SIZE,
         .usage = vk::BufferUsageFlagBits::eTransferSrc,
         .sharingMode = vk::SharingMode::eExclusive
     };

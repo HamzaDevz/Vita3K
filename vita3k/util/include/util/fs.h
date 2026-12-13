@@ -73,6 +73,7 @@ namespace fs_utils {
 fs::path generic_path(const fs::path &path);
 
 std::time_t to_time_t(fs::file_time_type time);
+fs::file_time_type from_time_t(std::time_t time);
 
 fs::path construct_file_name(const fs::path &base_path, const fs::path &folder_path, const fs::path &file_name, const fs::path &extension = "");
 
@@ -110,12 +111,16 @@ bool read_data(const fs::path &path, std::vector<uint8_t> &data);
 bool read_data(const fs::path &path, std::vector<int8_t> &data);
 bool read_data(const fs::path &path, std::vector<char> &data);
 bool copy_directory_contents(const fs::path &src_path, const fs::path &dst_path, fs::copy_options options = fs::copy_options::overwrite_existing);
+// Removes a file or a directory tree like fs::remove_all, giving its directories and files write access first so read only ones go too
+std::uintmax_t remove_tree(const fs::path &path, std::error_code &error);
+std::uintmax_t remove_tree(const fs::path &path);
 
 } // namespace fs_utils
 
 class Root {
     fs::path vita_fs_path;
     fs::path patch_path;
+    fs::path cheat_path;
     fs::path log_path;
     fs::path config_path;
     fs::path shared_path;
@@ -135,6 +140,13 @@ public:
     }
     fs::path get_patch_path() const {
         return patch_path;
+    }
+
+    void set_cheat_path(const fs::path &p) {
+        cheat_path = p;
+    }
+    fs::path get_cheat_path() const {
+        return cheat_path;
     }
 
     void set_log_path(const fs::path &p) {
