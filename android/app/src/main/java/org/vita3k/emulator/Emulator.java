@@ -11,6 +11,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.Process;
 import android.os.SystemClock;
 import android.util.Log;
 import android.util.SparseIntArray;
@@ -109,6 +110,7 @@ public class Emulator extends SDLActivity
     private ImagePathResultCallback pendingImagePathCallback;
     private final SparseIntArray exitComboHeld = new SparseIntArray();
     private boolean exitingToFrontend;
+    private static volatile Emulator runningActivity;
 
     public static Intent createLaunchIntent(Context context, String titleId, String gameTitle) {
         Intent intent = new Intent(context, Emulator.class);
@@ -207,6 +209,7 @@ public class Emulator extends SDLActivity
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        runningActivity = this;
         super.onCreate(savedInstanceState);
         if (!ensureNativeSessionInitialized()) {
             finish();
@@ -279,7 +282,29 @@ public class Emulator extends SDLActivity
         }
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_DESTROY);
         composeViewModelStore.clear();
+        final Thread gameThread = mSDLThread;
         super.onDestroy();
+        if (exitingToFrontend && isFinishing()) {
+            endProcess(gameThread);
+        }
+    }
+
+    // Android keeps the process, and its memory, once the activity is gone. End it when the game has
+    // stopped. A game launched meanwhile runs in this process: keep it then.
+    private void endProcess(Thread gameThread) {
+        new Thread(() -> {
+            try {
+                if (gameThread != null) {
+                    gameThread.join(10_000);
+                }
+                Thread.sleep(500);
+            } catch (InterruptedException ignored) {
+            }
+            if (runningActivity == this) {
+                Log.i(TAG, "Game closed, ending the process");
+                Process.killProcess(Process.myPid());
+            }
+        }, "EndProcess").start();
     }
 
     @Override
@@ -496,7 +521,11 @@ public class Emulator extends SDLActivity
             } catch (Throwable ignored) {
             }
             if (!isFinishing()) {
-                finish();
+                if (exitingToFrontend) {
+                    finishAffinity();
+                } else {
+                    finish();
+                }
             }
         });
     }
