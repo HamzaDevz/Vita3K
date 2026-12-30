@@ -21,6 +21,7 @@
 
 #include <io/vfs.h>
 
+#include <chrono>
 #include <map>
 #include <mutex>
 #include <string>
@@ -41,7 +42,9 @@ struct ImeState {
     uint32_t max_length;
     bool multiline;
     bool cancelable;
+    // The buffer of the game, until it has the entered text
     uint16_t *result;
+    std::u16string entered_text;
     char text[SCE_IME_DIALOG_MAX_TEXT_LENGTH];
     int32_t status;
 };
@@ -58,7 +61,8 @@ struct MsgState {
 };
 
 struct TrophyState {
-    uint32_t tick;
+    // When the setup dialog finishes
+    std::chrono::steady_clock::time_point done;
 };
 
 struct SavedataState {
@@ -102,6 +106,8 @@ struct NetcheckState {
 
 struct DialogState {
     mutable std::recursive_mutex mutex;
+    // Held while the entered text goes to the game, which can wait for the render thread. That one never takes this lock.
+    std::recursive_mutex entered_text_mutex;
 
     DialogType type = NO_DIALOG;
     SceCommonDialogStatus status = SCE_COMMON_DIALOG_STATUS_NONE;

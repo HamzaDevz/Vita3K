@@ -50,6 +50,7 @@ void copy_global_to_current(Config::CurrentConfig &current, const Config &cfg) {
     current.import_textures = cfg.import_textures;
     current.export_textures = cfg.export_textures;
     current.export_as_png = cfg.export_as_png;
+    // odin3: upstream only takes it from a custom config, our FPS hack toggle is in the global settings too
     current.vblank_rate = cfg.vblank_rate;
     current.shader_cache = cfg.shader_cache;
     current.spirv_shader = cfg.spirv_shader;

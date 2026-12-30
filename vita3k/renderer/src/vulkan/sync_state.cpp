@@ -43,19 +43,14 @@ void sync_clipping(VKContext &context) {
         // make the scissor the size of the framebuffer
         context.scissor = vk::Rect2D{ { 0, 0 }, { context.render_target->width, context.render_target->height } };
         break;
+    // a PS Vita draws only inside the region, whole tiles of it, whichever mode is not NONE
     case SCE_GXM_REGION_CLIP_ALL:
-        context.scissor = vk::Rect2D{};
-        break;
     case SCE_GXM_REGION_CLIP_OUTSIDE:
+    case SCE_GXM_REGION_CLIP_INSIDE:
         context.scissor = vk::Rect2D{
             { static_cast<int32_t>(scissor_x * res_multiplier), static_cast<int32_t>(scissor_y * res_multiplier) },
             { static_cast<uint32_t>(scissor_w * res_multiplier), static_cast<uint32_t>(scissor_h * res_multiplier) }
         };
-        break;
-    case SCE_GXM_REGION_CLIP_INSIDE:
-        // TODO: Implement SCE_GXM_REGION_CLIP_INSIDE
-        LOG_WARN("STUB SCE_GXM_REGION_CLIP_INSIDE");
-        context.scissor = vk::Rect2D{ { 0, 0 }, { context.render_target->width, context.render_target->height } };
         break;
     }
 
@@ -74,6 +69,7 @@ void sync_clipping(VKContext &context) {
         return;
 
     context.render_cmd.setScissor(0, context.scissor);
+    context.scissor_set = context.scissor;
 }
 
 void sync_stencil_func(VKContext &context, const bool is_back) {
@@ -106,6 +102,16 @@ void sync_depth_bias(VKContext &context) {
     context.render_cmd.setDepthBias(static_cast<float>(context.record.depth_bias_unit), 0.0, static_cast<float>(context.record.depth_bias_slope));
 }
 
+// clears must stay inside the render area, which the framebuffer can make smaller than the render target
+static vk::Rect2D framebuffer_rect(const VKContext &context) {
+    vk::Extent2D extent{ context.render_target->width, context.render_target->height };
+    if (context.current_framebuffer_extent.width) {
+        extent.width = std::min(extent.width, context.current_framebuffer_extent.width);
+        extent.height = std::min(extent.height, context.current_framebuffer_extent.height);
+    }
+    return { { 0, 0 }, extent };
+}
+
 void sync_depth_data(VKContext &context) {
     if (context.record.depth_stencil_surface.force_load)
         return;
@@ -118,9 +124,7 @@ void sync_depth_data(VKContext &context) {
         .clearValue = { .depthStencil = clear_value }
     };
     vk::ClearRect clear_rect{
-        .rect = vk::Rect2D{
-            .offset = { 0, 0 },
-            .extent = { context.render_target->width, context.render_target->height } },
+        .rect = framebuffer_rect(context),
         .baseArrayLayer = 0,
         .layerCount = 1
     };
@@ -139,9 +143,7 @@ void sync_stencil_data(VKContext &context, const MemState &mem) {
         .clearValue = { .depthStencil = clear_value }
     };
     vk::ClearRect clear_rect{
-        .rect = vk::Rect2D{
-            .offset = { 0, 0 },
-            .extent = { context.render_target->width, context.render_target->height } },
+        .rect = framebuffer_rect(context),
         .baseArrayLayer = 0,
         .layerCount = 1
     };
@@ -169,13 +171,11 @@ void sync_viewport_flat(VKContext &context) {
     if (!context.is_recording)
         return;
     context.render_cmd.setViewport(0, context.viewport);
+    context.viewport_growth = 1.0f;
 }
 
 void sync_viewport_real(VKContext &context, const float xOffset, const float yOffset, const float zOffset,
     const float xScale, const float yScale, const float zScale) {
-    if (xScale < 0)
-        LOG_ERROR("Game is using a viewport with negative width!");
-
     const float w = std::abs(2 * xScale);
     const float h = 2 * yScale;
     const float x = xOffset - std::abs(xScale);
@@ -200,6 +200,7 @@ void sync_viewport_real(VKContext &context, const float xOffset, const float yOf
     if (!context.is_recording)
         return;
     context.render_cmd.setViewport(0, context.viewport);
+    context.viewport_growth = 1.0f;
 }
 
 void sync_visibility_buffer(VKContext &context, Ptr<uint32_t> buffer, uint32_t stride) {

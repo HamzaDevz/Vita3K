@@ -25,11 +25,11 @@
 
 #include <gxm/functions.h>
 #include <gxm/types.h>
-#include <util/align.h>
 #include <util/float_to_half.h>
 #include <util/log.h>
 #include <util/vector_utils.h>
 
+#include <shader/gxp_parser.h>
 #include <shader/spirv_recompiler.h>
 
 #include <algorithm>
@@ -127,8 +127,8 @@ void sync_mask(const GLState &state, GLContext &context, const MemState &mem) {
     } else
 #endif
     {
-        auto width = context.render_target->width;
-        auto height = context.render_target->height;
+        auto width = context.render_target->mask_width;
+        auto height = context.render_target->mask_height;
         std::vector<GLubyte> emptyData(static_cast<size_t>(width) * height * 4, initial_byte);
         GLint texId;
         glGetIntegerv(GL_TEXTURE_BINDING_2D, &texId);
@@ -143,17 +143,18 @@ void sync_viewport_flat(const GLState &state, GLContext &context) {
     const GLsizei display_h = context.record.color_surface.height;
 
     const GLint vx = 0;
-    const GLint vy = static_cast<GLint>((context.current_framebuffer_height - display_h) * state.res_multiplier);
+    const GLint vy = 0;
     const GLsizei vw = static_cast<GLsizei>(display_w * state.res_multiplier);
     const GLsizei vh = static_cast<GLsizei>(display_h * state.res_multiplier);
 
     auto &cache = context.state_cache;
-    if (!cache.viewport_valid || cache.viewport[0] != vx || cache.viewport[1] != vy || cache.viewport[2] != vw || cache.viewport[3] != vh) {
+    if (!cache.viewport_valid || cache.viewport_is_float || cache.viewport[0] != vx || cache.viewport[1] != vy || cache.viewport[2] != vw || cache.viewport[3] != vh) {
         glViewport(vx, vy, vw, vh);
         cache.viewport[0] = vx;
         cache.viewport[1] = vy;
         cache.viewport[2] = vw;
         cache.viewport[3] = vh;
+        cache.viewport_is_float = false;
         cache.viewport_valid = true;
     }
     if (!cache.depth_range_valid) {
@@ -169,20 +170,38 @@ void sync_viewport_real(const GLState &state, GLContext &context, const float xO
     const GLfloat x = xOffset - std::abs(xScale);
     const GLfloat y = yOffset - std::abs(yScale);
 
+    auto &cache = context.state_cache;
+#ifndef __ANDROID__
+    // a PS Vita puts the viewport between pixels too, which the integer viewport cannot
+    const GLfloat fx = x * state.res_multiplier, fy = y * state.res_multiplier;
+    const GLfloat fw = w * state.res_multiplier, fh = h * state.res_multiplier;
+    if (!cache.viewport_valid || !cache.viewport_is_float || cache.viewport_float[0] != fx || cache.viewport_float[1] != fy
+        || cache.viewport_float[2] != fw || cache.viewport_float[3] != fh) {
+        glViewportIndexedf(0, fx, fy, fw, fh);
+        cache.viewport_float[0] = fx;
+        cache.viewport_float[1] = fy;
+        cache.viewport_float[2] = fw;
+        cache.viewport_float[3] = fh;
+        cache.viewport_is_float = true;
+        cache.viewport_growth = 1.0f;
+        cache.viewport_valid = true;
+    }
+#else
     const GLint vx = static_cast<GLint>(x * state.res_multiplier);
     const GLint vy = static_cast<GLint>(y * state.res_multiplier);
     const GLsizei vw = static_cast<GLsizei>(w * state.res_multiplier);
     const GLsizei vh = static_cast<GLsizei>(h * state.res_multiplier);
 
-    auto &cache = context.state_cache;
-    if (!cache.viewport_valid || cache.viewport[0] != vx || cache.viewport[1] != vy || cache.viewport[2] != vw || cache.viewport[3] != vh) {
+    if (!cache.viewport_valid || cache.viewport_is_float || cache.viewport[0] != vx || cache.viewport[1] != vy || cache.viewport[2] != vw || cache.viewport[3] != vh) {
         glViewport(vx, vy, vw, vh);
         cache.viewport[0] = vx;
         cache.viewport[1] = vy;
         cache.viewport[2] = vw;
         cache.viewport[3] = vh;
+        cache.viewport_is_float = false;
         cache.viewport_valid = true;
     }
+#endif
     if (!cache.depth_range_valid) {
         glDepthRangef(0.0f, 1.0f);
         cache.depth_range_valid = true;
@@ -190,17 +209,10 @@ void sync_viewport_real(const GLState &state, GLContext &context, const float xO
 }
 
 void sync_clipping(const GLState &state, GLContext &context) {
-    const GLsizei display_h = context.current_framebuffer_height;
     const GLsizei scissor_x = context.record.region_clip_min.x;
-    GLsizei scissor_y = 0;
-
-    if (context.record.viewport_flip[1] == -1.0f)
-        scissor_y = context.record.region_clip_min.y;
-    else
-        scissor_y = display_h - context.record.region_clip_max.y - 1;
-
-    const GLsizei scissor_w = context.record.region_clip_max.x - context.record.region_clip_min.x + 1;
-    const GLsizei scissor_h = context.record.region_clip_max.y - context.record.region_clip_min.y + 1;
+    const GLsizei scissor_y = context.record.region_clip_min.y;
+    const GLsizei scissor_w = std::max(context.record.region_clip_max.x - context.record.region_clip_min.x + 1, 0);
+    const GLsizei scissor_h = std::max(context.record.region_clip_max.y - context.record.region_clip_min.y + 1, 0);
 
     auto &cache = context.state_cache;
     bool enable = false;
@@ -211,20 +223,40 @@ void sync_clipping(const GLState &state, GLContext &context) {
     case SCE_GXM_REGION_CLIP_NONE:
         enable = false;
         break;
+    // a PS Vita draws only inside the region, whole tiles of it, whichever mode is not NONE
     case SCE_GXM_REGION_CLIP_ALL:
-        enable = true;
-        break;
     case SCE_GXM_REGION_CLIP_OUTSIDE:
+    case SCE_GXM_REGION_CLIP_INSIDE:
         enable = true;
         sx = static_cast<GLint>(scissor_x * state.res_multiplier);
         sy = static_cast<GLint>(scissor_y * state.res_multiplier);
         sw = static_cast<GLsizei>(scissor_w * state.res_multiplier);
         sh = static_cast<GLsizei>(scissor_h * state.res_multiplier);
         break;
-    case SCE_GXM_REGION_CLIP_INSIDE:
-        enable = false;
-        LOG_WARN("Unimplemented region clip mode used: SCE_GXM_REGION_CLIP_INSIDE");
-        break;
+    }
+
+    cache.region_enabled = enable;
+    cache.region[0] = sx;
+    cache.region[1] = sy;
+    cache.region[2] = sw;
+    cache.region[3] = sh;
+    sync_scissor(context, nullptr);
+}
+
+void sync_scissor(GLContext &context, const std::array<int32_t, 4> *band) {
+    auto &cache = context.state_cache;
+    const bool enable = cache.region_enabled || band;
+    GLint sx = cache.region[0], sy = cache.region[1];
+    GLsizei sw = cache.region[2], sh = cache.region[3];
+    if (band) {
+        const GLint left = cache.region_enabled ? std::max(sx, (*band)[0]) : (*band)[0];
+        const GLint bottom = cache.region_enabled ? std::max(sy, (*band)[1]) : (*band)[1];
+        const GLint right = cache.region_enabled ? std::min(sx + sw, (*band)[2]) : (*band)[2];
+        const GLint top = cache.region_enabled ? std::min(sy + sh, (*band)[3]) : (*band)[3];
+        sx = left;
+        sy = bottom;
+        sw = std::max(right - left, 0);
+        sh = std::max(top - bottom, 0);
     }
 
     if (!cache.scissor_valid || cache.scissor_enabled != enable) {
@@ -320,8 +352,8 @@ void sync_stencil_func(GLContext &context, const GxmRecordState &state, const bo
             return;
         face = GL_FRONT_AND_BACK;
     } else {
-        // the y flip makes the GXM front faces back faces for OpenGL, as for culling
-        face = is_back_stencil ? GL_FRONT : GL_BACK;
+        // In GXM, front faces are CW and back faces are CCW. The Y-flip turns GXM CW into OpenGL CCW (GL_FRONT).
+        face = is_back_stencil ? GL_BACK : GL_FRONT;
     }
     const GxmStencilStateOp &state_op = is_back_stencil ? state.back_stencil_state_op : state.front_stencil_state_op;
     const GxmStencilStateValues &state_vals = is_back_stencil ? state.back_stencil_state_values : state.front_stencil_state_values;
@@ -379,20 +411,29 @@ void sync_stencil_data(const GxmRecordState &state, const MemState &mem) {
     }
 }
 
-void sync_depth_stencil_data(const GLState &renderer, const GxmRecordState &state) {
-    glEnable(GL_DEPTH_TEST);
-    glEnable(GL_STENCIL_TEST);
+void clear_depth_stencil(const GLState &renderer, GLContext &context) {
+    const GxmRecordState &state = context.record;
     glDepthMask(GL_TRUE);
     glStencilMask(0xFF);
-
-    if (state.depth_stencil_surface.force_load)
-        return;
+    // A smaller scene leaves the rest of the texture as it is
+    const auto [width, height] = context.get_drawn_size();
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(0, 0, static_cast<GLsizei>(width * renderer.res_multiplier), static_cast<GLsizei>(height * renderer.res_multiplier));
 
     // clear both aspects with a single call, clearing them separately keeps the
     // driver from fast clearing the packed depth stencil buffer
     set_clear_depth(renderer, state);
     glClearStencil(state.depth_stencil_surface.stencil);
     glClear(GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+
+    // Back to the state of the next draw
+    GLStateCache &cache = context.state_cache;
+    cache.depth_mask_valid = cache.scissor_valid = cache.scissor_rect_valid = false;
+    cache.stencil_front.valid = cache.stencil_back.valid = false;
+    sync_depth_write_enable(context, state.front_depth_write_mode, true);
+    sync_stencil_func(context, state, false);
+    sync_stencil_func(context, state, true);
+    sync_clipping(renderer, context);
 }
 
 void sync_polygon_mode(GLContext &context, const SceGxmPolygonMode mode, const bool front) {
@@ -415,6 +456,10 @@ void sync_polygon_mode(GLContext &context, const SceGxmPolygonMode mode, const b
         break;
     }
 
+    // OpenGL ES has no polygon mode, its triangles are always filled
+    if (!glPolygonMode)
+        return;
+
     auto &cache = context.state_cache;
     if (cache.polygon_mode_valid && cache.polygon_mode == gl_mode)
         return;
@@ -431,7 +476,9 @@ void sync_point_line_width(const GLState &state, GLContext &context, const std::
     if (cache.point_line_width_valid && cache.line_width == w)
         return;
     glLineWidth(w);
-    glPointSize(w);
+    // OpenGL ES has no glPointSize, the size of points comes from gl_PointSize
+    if (glPointSize)
+        glPointSize(w);
     cache.line_width = w;
     cache.point_line_width_valid = true;
 }
@@ -473,16 +520,13 @@ void sync_texture(GLState &state, GLContext &context, MemState &mem, std::size_t
         return;
     }
 
-    if (index >= SCE_GXM_MAX_TEXTURE_UNITS) {
-        // Vertex textures
-        context.shader_hints.vertex_textures[index - SCE_GXM_MAX_TEXTURE_UNITS] = format;
-    } else {
-        context.shader_hints.fragment_textures[index] = format;
-    }
+    SceGxmTextureFormat &hint = index >= SCE_GXM_MAX_TEXTURE_UNITS ? context.shader_hints.vertex_textures[index - SCE_GXM_MAX_TEXTURE_UNITS] : context.shader_hints.fragment_textures[index];
+    hint = format;
 
     glActiveTexture(static_cast<GLenum>(static_cast<std::size_t>(GL_TEXTURE0) + index));
     state.surface_cache.set_gamma_sampling(index, 0);
 
+    renderer::texture::remove_unused_filters(texture);
     // linear strided textures use the mag filter as the min filter too
     const bool point_sampled = (texture.mag_filter == SCE_GXM_TEXTURE_FILTER_POINT)
         && ((texture.texture_type() == SCE_GXM_TEXTURE_LINEAR_STRIDED) || (texture.min_filter == SCE_GXM_TEXTURE_FILTER_POINT));
@@ -505,13 +549,24 @@ void sync_texture(GLState &state, GLContext &context, MemState &mem, std::size_t
         && !gxm::is_yuv_format(base_format)
         && !gxm::is_paletted_format(base_format);
 
-    if (can_be_surface && target.data.address() == data_addr && !covers_part_of_target) {
+    const SceGxmColorBaseFormat target_base_format = gxm::get_base_format(target.colorFormat);
+    const bool target_stored_rawly = state.features.preserve_f16_nan_as_u16 && color::is_write_surface_stored_rawly(target_base_format);
+
+    TextureSource source;
+    if (can_be_surface)
+        source = state.surface_writes.find_source(state, texture);
+    // Another surface can have newer pixels in the memory of the target
+    const bool target_is_newest = state.disable_surface_sync || source.color == data_addr;
+
+    if (can_be_surface && target.data.address() == data_addr && target_is_newest && !covers_part_of_target && !target_stored_rawly) {
         texture_as_surface = context.current_color_attachment;
+        if (texture.gamma_mode) {
+            if (const GLuint view = state.surface_cache.srgb_view_of(static_cast<GLuint>(texture_as_surface)))
+                texture_as_surface = view;
+        }
         swizzle_surface = color::translate_swizzle(context.record.color_surface.colorFormat);
 
-        const SceGxmColorBaseFormat surface_format = gxm::get_base_format(context.record.color_surface.colorFormat);
-        const bool stored_rawly = state.features.preserve_f16_nan_as_u16 && color::is_write_surface_stored_rawly(surface_format);
-        filterable_surface = !stored_rawly && !color::is_write_surface_non_linearity_filtering(surface_format);
+        filterable_surface = !color::is_write_surface_non_linearity_filtering(target_base_format);
         if (index < SCE_GXM_MAX_TEXTURE_UNITS) {
             const uint32_t bit = 1U << index;
             if (filterable_surface && !point_sampled && (state.res_multiplier > 1.0f))
@@ -533,30 +588,9 @@ void sync_texture(GLState &state, GLContext &context, MemState &mem, std::size_t
             const std::uint16_t width = static_cast<std::uint16_t>(texture_width);
             const std::uint16_t height = static_cast<std::uint16_t>(texture_height);
 
-            if (renderer::texture::convert_base_texture_format_to_base_color_format(base_format, format_target_of_texture)) {
-                std::uint32_t stride_in_pixels = width;
-
-                switch (texture.texture_type()) {
-                case SCE_GXM_TEXTURE_LINEAR_STRIDED:
-                    stride_in_pixels = gxm::get_stride_in_bytes(texture) / ((gxm::bits_per_pixel(base_format) + 7) >> 3);
-                    break;
-                case SCE_GXM_TEXTURE_LINEAR:
-                    // when the texture is linear, the stride should be aligned to 8 pixels
-                    stride_in_pixels = align(stride_in_pixels, 8);
-                    break;
-                case SCE_GXM_TEXTURE_TILED:
-                    // tiles are 32x32
-                    stride_in_pixels = align(stride_in_pixels, 32);
-                    break;
-                default:
-                    break;
-                }
-
+            if (source.color && renderer::texture::convert_base_texture_format_to_base_color_format(base_format, format_target_of_texture)) {
                 std::uint32_t swizz_raw = 0;
-
-                texture_as_surface = state.surface_cache.retrieve_color_surface_texture_handle(
-                    state, width, height, stride_in_pixels, format_target_of_texture, Ptr<void>(data_addr),
-                    SurfaceTextureRetrievePurpose::SAMPLING, swizz_raw, nullptr, nullptr, texture.gamma_mode != 0);
+                texture_as_surface = state.surface_cache.retrieve_color_surface_as_texture(state, source.color, texture, format_target_of_texture, swizz_raw);
 
                 swizzle_surface = color::translate_swizzle(static_cast<SceGxmColorFormat>(format_target_of_texture | swizz_raw));
                 only_nearest = color::is_write_surface_non_linearity_filtering(format_target_of_texture);
@@ -573,13 +607,8 @@ void sync_texture(GLState &state, GLContext &context, MemState &mem, std::size_t
                 }
             }
 
-            // Try to retrieve S24D8 texture
-            if (!texture_as_surface) {
-                SceGxmDepthStencilSurface lookup_temp;
-                lookup_temp.depth_data = data_addr;
-                lookup_temp.stencil_data.reset();
-
-                texture_as_surface = state.surface_cache.retrieve_depth_stencil_texture_handle(state, mem, lookup_temp, width, height, true);
+            if (!texture_as_surface && source.depth) {
+                texture_as_surface = state.surface_cache.retrieve_depth_as_texture(state, index, source, width, height);
                 if (texture_as_surface) {
                     only_nearest = true;
                 }
@@ -595,20 +624,23 @@ void sync_texture(GLState &state, GLContext &context, MemState &mem, std::size_t
             context.current_frag_render_info.surface_mask &= ~bit;
     }
 
-    // point-sampled reads of a mipmapped surface stay on the base level, as before mipmaps were added
+    // point-sampled reads of a color surface must use nearest filtering and stay on the base level
     GLuint sampler = 0;
-    if (filterable_surface && point_sampled && (state.res_multiplier > 1.0f)) {
-        if (!context.point_surface_samplers[0]) {
-            context.point_surface_samplers.init(glGenSamplers, glDeleteSamplers);
-            for (int decode = 0; decode < 2; decode++) {
-                const GLuint point_sampler = context.point_surface_samplers[decode];
-                glSamplerParameteri(point_sampler, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-                glSamplerParameteri(point_sampler, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-                if (state.surface_cache.support_srgb_decode)
-                    glSamplerParameteri(point_sampler, GL_TEXTURE_SRGB_DECODE_EXT, decode ? GL_DECODE_EXT : GL_SKIP_DECODE_EXT);
-            }
+    if (filterable_surface && point_sampled) {
+        const bool decode = texture.gamma_mode != 0;
+        const GLenum wrap_s = texture::translate_wrap_mode(static_cast<SceGxmTextureAddrMode>(texture.uaddr_mode));
+        const GLenum wrap_t = texture::translate_wrap_mode(static_cast<SceGxmTextureAddrMode>(texture.vaddr_mode));
+        GLuint &point_sampler = context.point_surface_samplers[{ decode, wrap_s, wrap_t }];
+        if (!point_sampler) {
+            glGenSamplers(1, &point_sampler);
+            glSamplerParameteri(point_sampler, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            glSamplerParameteri(point_sampler, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            glSamplerParameteri(point_sampler, GL_TEXTURE_WRAP_S, wrap_s);
+            glSamplerParameteri(point_sampler, GL_TEXTURE_WRAP_T, wrap_t);
+            if (state.surface_cache.support_srgb_decode)
+                glSamplerParameteri(point_sampler, GL_TEXTURE_SRGB_DECODE_EXT, decode ? GL_DECODE_EXT : GL_SKIP_DECODE_EXT);
         }
-        sampler = context.point_surface_samplers[texture.gamma_mode ? 1 : 0];
+        sampler = point_sampler;
     }
     if (context.bound_samplers[index] != sampler) {
         glBindSampler(static_cast<GLuint>(index), sampler);
@@ -617,6 +649,9 @@ void sync_texture(GLState &state, GLContext &context, MemState &mem, std::size_t
 
     if (texture_as_surface != 0) {
         glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(texture_as_surface));
+        // the texture cache does not configure surfaces, which would otherwise keep repeating
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, texture::translate_wrap_mode(static_cast<SceGxmTextureAddrMode>(texture.uaddr_mode)));
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, texture::translate_wrap_mode(static_cast<SceGxmTextureAddrMode>(texture.vaddr_mode)));
         if (state.surface_cache.support_srgb_decode)
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SRGB_DECODE_EXT, texture.gamma_mode ? GL_DECODE_EXT : GL_SKIP_DECODE_EXT);
 
@@ -625,51 +660,50 @@ void sync_texture(GLState &state, GLContext &context, MemState &mem, std::size_t
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
         }
 
-        if (base_format != SCE_GXM_TEXTURE_BASE_FORMAT_X8U24) {
-            // a surface keeps the components apart, unlike the packed upload of a U4U4U4U4 texture
-            const SceGxmTextureFormat swizzle_format = (base_format == SCE_GXM_TEXTURE_BASE_FORMAT_U4U4U4U4)
-                ? static_cast<SceGxmTextureFormat>(SCE_GXM_TEXTURE_BASE_FORMAT_U8U8U8U8 | (format & SCE_GXM_TEXTURE_SWIZZLE_MASK))
-                : format;
-            const GLint *swizzle = texture::translate_swizzle(swizzle_format);
+        // a surface keeps the components apart, unlike the packed upload of a U4U4U4U4 or U5U6U5 texture
+        SceGxmTextureFormat swizzle_format = format;
+        if (base_format == SCE_GXM_TEXTURE_BASE_FORMAT_U4U4U4U4)
+            swizzle_format = static_cast<SceGxmTextureFormat>(SCE_GXM_TEXTURE_BASE_FORMAT_U8U8U8U8 | (format & SCE_GXM_TEXTURE_SWIZZLE_MASK));
+        else if (base_format == SCE_GXM_TEXTURE_BASE_FORMAT_U5U6U5)
+            swizzle_format = static_cast<SceGxmTextureFormat>(SCE_GXM_TEXTURE_BASE_FORMAT_U8U8U8 | (format & SCE_GXM_TEXTURE_SWIZZLE_MASK));
+        const GLint *swizzle = texture::translate_swizzle(swizzle_format);
 
-            if (swizzle) {
-                GLint desired_swizzle[4] = { GL_RED, GL_GREEN, GL_BLUE, GL_ALPHA };
-                if (swizzle_surface) {
-                    if (std::memcmp(swizzle_surface, swizzle, 16) != 0) {
-                        for (int i = 0; i < 4; i++) {
-                            if ((swizzle[i] < GL_RED) || (swizzle[i] > GL_ALPHA)) {
-                                desired_swizzle[i] = swizzle[i];
-                            } else {
-                                desired_swizzle[i] = GL_RED + i;
-                                for (int j = 0; j < 4; j++) {
-                                    if (swizzle[i] == swizzle_surface[j]) {
-                                        desired_swizzle[i] = GL_RED + j;
-                                        break;
-                                    }
-                                }
-                            }
+        if (swizzle) {
+            GLint desired_swizzle[4] = { GL_RED, GL_GREEN, GL_BLUE, GL_ALPHA };
+            if (swizzle_surface) {
+                for (int i = 0; i < 4; i++) {
+                    if ((swizzle[i] < GL_RED) || (swizzle[i] > GL_ALPHA)) {
+                        desired_swizzle[i] = swizzle[i];
+                        continue;
+                    }
+                    for (int j = 0; j < 4; j++) {
+                        if (swizzle[i] == swizzle_surface[j]) {
+                            desired_swizzle[i] = GL_RED + j;
+                            break;
                         }
                     }
-                } else {
-                    static bool has_happened = false;
-                    LOG_TRACE_IF(!has_happened, "No surface swizzle found, use default texture swizzle");
-                    has_happened = true;
-                    std::memcpy(desired_swizzle, swizzle, sizeof(desired_swizzle));
                 }
+            } else {
+                static bool has_happened = false;
+                LOG_TRACE_IF(!has_happened, "No surface swizzle found, use default texture swizzle");
+                has_happened = true;
+                std::memcpy(desired_swizzle, swizzle, sizeof(desired_swizzle));
+            }
 
 #ifdef __ANDROID__
-                for (int i = 0; i < 4; i++) {
-                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_R + i, desired_swizzle[i]);
-                }
-#else
-                glTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_RGBA, desired_swizzle);
-#endif
+            for (int i = 0; i < 4; i++) {
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_R + i, desired_swizzle[i]);
             }
+#else
+            glTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_RGBA, desired_swizzle);
+#endif
         }
     } else {
-        state.complete_readbacks_overlapping(mem, data_addr, data_addr + renderer::texture::texture_source_size(texture));
+        renderer::texture::finish_writes_to_texture(state, mem, texture);
         if (config.texture_cache) {
             state.texture_cache.cache_and_bind_texture(texture, mem);
+            if (state.texture_cache.is_other_format_bound())
+                hint = static_cast<SceGxmTextureFormat>(format | shader::REPLACED_TEXTURE);
         } else {
             texture::bind_texture_without_cache(state.texture_cache, texture, mem);
         }
@@ -1018,4 +1052,22 @@ void sync_vertex_streams_and_attributes(const GLState &renderer, GLContext &cont
     }
     glBindBuffer(GL_ARRAY_BUFFER, 0);
 }
+
+void sync_visibility_buffer(GLContext &context, Ptr<uint32_t> buffer, uint32_t stride) {
+    context.visibility_buffer = buffer;
+    context.visibility_size = static_cast<uint32_t>(stride / sizeof(uint32_t));
+    sync_visibility_index(context, context.visibility_enable, context.visibility_requested_index, context.visibility_increment);
+}
+
+void sync_visibility_index(GLContext &context, bool enable, uint32_t index, bool is_increment) {
+    context.visibility_enable = enable;
+    context.visibility_requested_index = index;
+    if (enable && context.visibility_buffer && index >= context.visibility_size) {
+        LOG_WARN_ONCE("Using visibility index {} which is too big for the buffer", index);
+        index = 0;
+    }
+    context.visibility_index = (enable && (!context.visibility_buffer || index < context.visibility_size)) ? static_cast<int32_t>(index) : -1;
+    context.visibility_increment = is_increment;
+}
+
 } // namespace renderer::gl

@@ -24,6 +24,7 @@
 
 #include <gxm/functions.h>
 #include <gxm/types.h>
+#include <renderer/functions.h>
 #include <renderer/shaders.h>
 #include <shader/spirv_recompiler.h>
 
@@ -488,6 +489,8 @@ static const vk::SpecializationInfo spec_infos[4] = { SPEC_INFO(0), SPEC_INFO(1)
 #undef SPEC_INFO
 
 static bool manifest_lists(VKState &state, std::mutex &shaders_mutex, const Sha256Hash &hash) {
+    if (state.generated_shaders_stale)
+        return false;
     std::lock_guard<std::mutex> guard(shaders_mutex);
     return std::ranges::any_of(state.shaders_cache_hashs, [&hash](const ShadersHash &entry) {
         return entry.vert == hash || entry.frag == hash;
@@ -531,7 +534,7 @@ vk::PipelineShaderStageCreateInfo PipelineCache::retrieve_shader(const SceGxmPro
     const bool listed = manifest_lists(state, shaders_mutex, hash);
 
     if (*shader_module == shader_compiling && !masked_fetch && !mask_test && listed) {
-        precompile_shader(hash, false);
+        precompile_shader(hash, false, false);
     }
 
     if (*shader_module != shader_compiling) {
@@ -561,17 +564,6 @@ vk::PipelineShaderStageCreateInfo PipelineCache::retrieve_shader(const SceGxmPro
     };
 
     *shader_module = state.device.createShaderModule(shader_info);
-    if (!masked_fetch && !mask_test) {
-        std::lock_guard<std::mutex> guard(shaders_mutex);
-        // Save shader cache hashes
-        // vertex and fragment shaders are not linked together so no need to associate them
-        Sha256Hash empty_hash{};
-        if (is_vertex) {
-            state.shaders_cache_hashs.push_back({ hash, empty_hash });
-        } else {
-            state.shaders_cache_hashs.push_back({ empty_hash, hash });
-        }
-    }
 
     vk::PipelineShaderStageCreateInfo shader_stage_info{
         .stage = is_vertex ? vk::ShaderStageFlagBits::eVertex : vk::ShaderStageFlagBits::eFragment,
@@ -670,7 +662,8 @@ vk::RenderPass PipelineCache::retrieve_render_pass(vk::Format format, bool force
         .storeOp = store_op,
         .stencilLoadOp = load_op,
         .stencilStoreOp = store_op,
-        .initialLayout = force_load ? vk::ImageLayout::eDepthStencilReadOnlyOptimal : vk::ImageLayout::eUndefined,
+        // an undefined layout would also discard the samples outside of the render area
+        .initialLayout = vk::ImageLayout::eDepthStencilReadOnlyOptimal,
         .finalLayout = vk::ImageLayout::eDepthStencilReadOnlyOptimal
     };
 
@@ -702,6 +695,9 @@ vk::RenderPass PipelineCache::retrieve_render_pass(vk::Format format, bool force
     if (state.features.support_shader_interlock) {
         // Interlock writes must precede both attachment access and subsequent interlock draws.
         dependencies[1].srcAccessMask |= vk::AccessFlagBits::eShaderWrite;
+        // which includes the load of the attachment, and the interlock writes of the previous pass
+        dependencies[0].srcStageMask |= vk::PipelineStageFlagBits::eFragmentShader;
+        dependencies[0].srcAccessMask |= vk::AccessFlagBits::eShaderWrite;
         if (no_color) {
             dependencies[0].dstStageMask |= vk::PipelineStageFlagBits::eFragmentShader;
             dependencies[0].dstAccessMask |= vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite;
@@ -786,12 +782,10 @@ vk::PipelineVertexInputStateCreateInfo PipelineCache::get_vertex_input_state(con
     uint32_t repacked_streams = 0;
     std::array<std::vector<uint32_t>, SCE_GXM_MAX_VERTEX_STREAMS> repacked_offsets;
     std::array<uint32_t, SCE_GXM_MAX_VERTEX_STREAMS> repacked_strides{};
-    // with memory mapping the guest buffer is read in place and cannot be repacked
-    if (!state.features.enable_memory_mapping) {
-        for (uint32_t stream_index = 0; stream_index < vertex_program.streams.size() && stream_index < SCE_GXM_MAX_VERTEX_STREAMS; stream_index++) {
-            if (get_repacked_stream_layout(vertex_program, stream_index, repacked_offsets[stream_index], repacked_strides[stream_index]))
-                repacked_streams |= (1 << stream_index);
-        }
+    // these streams are copied even with memory mapping, see bind_vertex_streams
+    for (uint32_t stream_index = 0; stream_index < vertex_program.streams.size() && stream_index < SCE_GXM_MAX_VERTEX_STREAMS; stream_index++) {
+        if (get_repacked_stream_layout(vertex_program, stream_index, repacked_offsets[stream_index], repacked_strides[stream_index]))
+            repacked_streams |= (1 << stream_index);
     }
 
     for (const SceGxmVertexAttribute &attribute : vertex_program.attributes) {
@@ -902,6 +896,9 @@ vk::PipelineVertexInputStateCreateInfo PipelineCache::get_vertex_input_state(con
 }
 
 void PipelineCache::compiler_thread(MemState &mem) {
+    // The render thread can wait for this one
+    mark_renderer_thread();
+
     moodycamel::ConsumerToken consumer_token(pipeline_compile_queue);
 
     // just a single loop, waiting for a pipeline compile request and compiling it
@@ -948,7 +945,7 @@ vk::Pipeline PipelineCache::compile_pipeline(SceGxmPrimitiveType type, vk::Rende
 
     const bool maskupdate = fragment_program_gxm.is_maskupdate;
     const bool is_fragment_disabled = !maskupdate && (record.front_side_fragment_program_mode == SCE_GXM_FRAGMENT_PROGRAM_DISABLED || gxm_fragment_shader->has_no_effect());
-    const vk::PipelineShaderStageCreateInfo vertex_shader = retrieve_shader(vertex_program_gxm.program.get(mem), vertex_program.hash, true, false, mem, hints);
+    const vk::PipelineShaderStageCreateInfo vertex_shader = retrieve_shader(vertex_program_gxm.program.get(mem), record.vertex_program_hash, true, false, mem, hints);
     vk::PipelineShaderStageCreateInfo fragment_shader;
     const bool test_mask = state.features.use_mask_bit && hints.mask_test;
     if (is_fragment_disabled && test_mask) {
@@ -967,8 +964,24 @@ vk::Pipeline PipelineCache::compile_pipeline(SceGxmPrimitiveType type, vk::Rende
             .pName = "main_fs"
         };
     } else if (!is_fragment_disabled) {
-        fragment_shader = retrieve_shader(gxm_fragment_shader, fragment_program.hash, false, maskupdate, mem, hints, record.is_gamma_corrected,
+        fragment_shader = retrieve_shader(gxm_fragment_shader, record.fragment_program_hash, false, maskupdate, mem, hints, record.is_gamma_corrected,
             record.color_base_format == SCE_GXM_COLOR_BASE_FORMAT_U2F10F10F10);
+    }
+    {
+        // The manifest is shared with the OpenGL renderer, which links programs, so the pair is listed
+        // and not each shader. The fragment program is listed even when it is disabled for this pipeline.
+        const ShadersHash program{ record.fragment_program_hash, record.vertex_program_hash };
+        bool listed_now = false;
+        {
+            std::lock_guard<std::mutex> guard(shaders_mutex);
+            if (std::ranges::find(state.shaders_cache_hashs, program) == state.shaders_cache_hashs.end()) {
+                state.shaders_cache_hashs.push_back(program);
+                listed_now = true;
+            }
+        }
+        // a disabled fragment program is not translated here, but OpenGL needs its record to link the pair
+        if (listed_now && is_fragment_disabled)
+            save_untranslated_shader_record(state.shaders_path, *gxm_fragment_shader, hints, maskupdate);
     }
     const vk::PipelineShaderStageCreateInfo shader_stages[] = { vertex_shader, fragment_shader };
     // Depth-only draws still need the mask test before depth/stencil updates.
@@ -989,8 +1002,7 @@ vk::Pipeline PipelineCache::compile_pipeline(SceGxmPrimitiveType type, vk::Rende
         .pNext = state.support_unclamped_depth ? &depth_clip : nullptr,
         .polygonMode = translate_polygon_mode(record.front_polygon_mode),
         .cullMode = translate_cull_mode(record.cull_mode),
-        // front face is always counter clockwise
-        .frontFace = vk::FrontFace::eCounterClockwise,
+        .frontFace = vk::FrontFace::eClockwise,
         .depthBiasEnable = !maskupdate,
         .lineWidth = 1.0f
     };
@@ -1095,6 +1107,8 @@ vk::Pipeline PipelineCache::compile_pipeline(SceGxmPrimitiveType type, vk::Rende
 }
 
 vk::Pipeline PipelineCache::retrieve_pipeline(VKContext &context, SceGxmPrimitiveType &type, bool consider_for_async, MemState &mem) {
+    update_shader_hashes(context, mem);
+
     const GxmRecordState &record = context.record;
     // get the hash of the current context
     uint64_t key = XXH3_64bits(&record, record_pipeline_len);
@@ -1143,7 +1157,6 @@ vk::Pipeline PipelineCache::retrieve_pipeline(VKContext &context, SceGxmPrimitiv
     const bool use_shader_interlock = !maskupdate && !is_fragment_disabled && !context.shader_hints.masked_framebuffer_fetch && state.features.support_shader_interlock && gxm_fragment_shader->is_frag_color_used();
     const vk::RenderPass render_pass = maskupdate ? retrieve_mask_render_pass() : (use_shader_interlock ? context.current_shader_interlock_pass : context.current_render_pass);
     // update the shader hints
-    context.shader_hints.color_format = record.color_surface.colorFormat;
     context.shader_hints.attributes = &vertex_program_gxm.attributes;
 
     // note: the flag can_use_deferred_compilation is not considered here because it causes way too many false positives
@@ -1186,7 +1199,7 @@ vk::Pipeline PipelineCache::retrieve_pipeline(VKContext &context, SceGxmPrimitiv
     }
 }
 
-vk::ShaderModule PipelineCache::precompile_shader(const Sha256Hash &hash, bool search_first) {
+vk::ShaderModule PipelineCache::precompile_shader(const Sha256Hash &hash, bool search_first, bool translate) {
     if (search_first) {
         // happens while loading the thread, no parallel access so no need for a mutex
         auto it = shaders.find(hash);
@@ -1194,17 +1207,38 @@ vk::ShaderModule PipelineCache::precompile_shader(const Sha256Hash &hash, bool s
             return it->second;
     }
 
+    return create_precompiled_module(hash, load_precompiled_source(hash, translate));
+}
+
+bool PipelineCache::has_shader(const Sha256Hash &hash) {
+    std::lock_guard<std::mutex> guard(shaders_mutex);
+    return shaders.contains(hash);
+}
+
+std::vector<uint32_t> PipelineCache::load_precompiled_source(const Sha256Hash &hash, bool translate) {
     if (!fs::exists(state.shaders_path) || fs::is_empty(state.shaders_path))
-        return nullptr;
+        return {};
 
     if (!manifest_lists(state, shaders_mutex, hash))
-        return nullptr;
+        return {};
 
     Sha256Hash shader_hash;
     memcpy(shader_hash.data(), hash.data(), sizeof(Sha256Hash));
     const std::string shader_file_name = fmt::format("vk{}-{}.spv", shader::CURRENT_VERSION, hex_string(shader_hash));
-    const std::vector<uint32_t> source = renderer::pre_load_shader_spirv(state.shaders_path / shader_file_name);
+    std::vector<uint32_t> source = renderer::pre_load_shader_spirv(state.shaders_path / shader_file_name);
 
+    if (source.empty() && translate) {
+        // Listed by the OpenGL renderer, or generated by another version of the translator: translate
+        // it again and keep the result for the next launch
+        if (const std::unique_ptr<ShaderRecord> record = load_shader_record(state.shaders_path, hash))
+            source = load_spirv_shader(record->get_program(), state.features, true, record->hints, record->maskupdate,
+                state.shaders_path, state.shaders_log_path, fmt::format("vk{}", shader::CURRENT_VERSION), true);
+    }
+
+    return source;
+}
+
+vk::ShaderModule PipelineCache::create_precompiled_module(const Sha256Hash &hash, const std::vector<uint32_t> &source) {
     if (source.empty())
         return nullptr;
 

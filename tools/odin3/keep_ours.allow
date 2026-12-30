@@ -1,0 +1,16 @@
+vita3k/renderer/src/vulkan/context.cpp: perdu   // When CPU reads are trapped, only the surfaces the game actually read are synced back, which is cheap:
+vita3k/renderer/src/vulkan/context.cpp: perdu   // disable_surface_sync only spares syncing every linear surface when the memory cannot be protected
+vita3k/renderer/src/vulkan/context.cpp: perdu   const bool sync_read_surfaces = !state.disable_surface_sync || state.surface_cache.can_mprotect_mapped_memory;
+vita3k/renderer/src/vulkan/context.cpp: perdu   if (state.features.enable_memory_mapping && sync_read_surfaces && submit)
+vita3k/renderer/src/vulkan/pipeline_cache.cpp: perdu   fragment_shader = retrieve_shader(gxm_fragment_shader, fragment_program.hash, false, maskupdate, mem, hints, record.is_gamma_corrected,
+vita3k/renderer/src/vulkan/surface_cache.cpp: perdu   const uint32_t guard_native_byte_offset = data_delta % stride_bytes;
+vita3k/renderer/src/vulkan/surface_cache.cpp: perdu   && info.original_width > 0 && info.original_height > 0;
+vita3k/renderer/src/vulkan/surface_cache.cpp: perdu   if (state.features.use_texture_viewport && base_format == info.format && !reads_current_attachment) {
+vita3k/renderer/src/vulkan/surface_cache.cpp: perdu   const uint32_t native_byte_offset = data_delta % stride_bytes;
+vita3k/renderer/src/vulkan/surface_cache.cpp: perdu   const uint32_t src_byte_offset = scaled_store_col * bytes_per_pixel_in_store + sub_texel_byte;
+vita3k/renderer/src/vulkan/surface_cache.cpp: perdu   const uint32_t dst_pixel_stride = src_pixel_stride * ratio;
+vita3k/renderer/src/vulkan/surface_cache.cpp: perdu   const vk::DeviceSize buffer_size = static_cast<vk::DeviceSize>(src_pixel_stride) * bytes_per_pixel_in_store * align(height, 4) + src_byte_offset + bytes_per_pixel_in_store;
+vita3k/renderer/src/vulkan/texture.cpp: perdu   static bool is_depth_stencil_compatible_format(SceGxmTextureBaseFormat format) {
+vita3k/renderer/src/vulkan/texture.cpp: perdu   if (!lookup_result.has_value() && is_depth_stencil_compatible_format(base_format)) {
+vita3k/shader/include/shader/spirv_recompiler.h: perdu   static constexpr uint32_t CURRENT_VERSION = 25;
+vita3k/shader/src/spirv_recompiler.cpp: perdu   const VertexProgramOutputProperties &properties = vertex_properties_map.at(vo);

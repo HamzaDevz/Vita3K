@@ -15,7 +15,9 @@
 // with this program; if not, write to the Free Software Foundation, Inc.,
 // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 
+#include <renderer/functions.h>
 #include <renderer/profile.h>
+#include <renderer/shaders.h>
 
 #include <renderer/gl/functions.h>
 #include <renderer/gl/state.h>
@@ -87,8 +89,15 @@ void draw(GLState &renderer, GLContext &context, const FeatureState &features, S
     MemState &mem, const Config &config, int32_t base_vertex) {
     R_PROFILE(__func__);
 
-    // a draw whose color nothing observes and which leaves depth, stencil and guest memory untouched has no effect
-    if (context.record.skip_color_output && !may_write_depth_stencil(context.record) && !may_store_to_memory(context.record, mem)) {
+    if (context.clear_depth_stencil_pending) {
+        clear_depth_stencil(renderer, context);
+        context.clear_depth_stencil_pending = false;
+    }
+
+    // a draw whose color nothing observes and which leaves depth, stencil and guest memory untouched has no effect,
+    // unless its samples are counted for the visibility buffer
+    const bool counts_visibility = !context.record.is_maskupdate && context.visibility_buffer && context.visibility_index >= 0;
+    if (context.record.skip_color_output && !counts_visibility && !may_write_depth_stencil(context.record) && !may_store_to_memory(context.record, mem)) {
         drop_draw_data(context);
         return;
     }
@@ -142,21 +151,24 @@ void draw(GLState &renderer, GLContext &context, const FeatureState &features, S
         renderer.poll_pending_programs();
 
     const SceGxmVertexProgram &gxm_vertex_program = *context.record.vertex_program.get(mem);
-    const auto &vert_hash = gxm_vertex_program.renderer_data->hash;
-    const auto &frag_hash = gxm_fragment_program.renderer_data->hash;
+    update_shader_hashes(context, mem);
+    const auto &vert_hash = context.record.vertex_program_hash;
+    const auto &frag_hash = context.record.fragment_program_hash;
 
     // Trying to cache: the last time vs this time shader pair. Does it different somehow?
     // If it's different, we need to switch. Else just stick to it.
     if (vert_hash != context.last_draw_vertex_program_hash || frag_hash != context.last_draw_fragment_program_hash || context.last_depth_replacement != unclamped_depth) {
         // Need to recompile!
         bool is_compiling = false;
-        SharedGLObject program = gl::compile_program(renderer, context, context.record, features, mem, config.shader_cache, config.spirv_shader, gxm_fragment_program.is_maskupdate, &is_compiling);
+        SharedGLObject program = gl::compile_program(renderer, context, context.record, features, mem, config.shader_cache && !renderer.generated_shaders_stale, config.spirv_shader, gxm_fragment_program.is_maskupdate, &is_compiling);
 
         if (!program) {
             // Drop the draw. The last draw hashes are left untouched on purpose, so the next
             // draw using this pair goes through the cache lookup again and picks the program
             // up as soon as the driver is done with it.
             LOG_ERROR_IF(!is_compiling, "Fail to get program!");
+            if (counts_visibility)
+                context.visibility_queries.push_back({ context.visibility_buffer + context.visibility_index, context.visibility_increment, 0 });
             drop_draw_data(context);
             return;
         }
@@ -190,8 +202,7 @@ void draw(GLState &renderer, GLContext &context, const FeatureState &features, S
 
     const bool use_raw_image = renderer.features.preserve_f16_nan_as_u16 && color::is_write_surface_stored_rawly(gxm::get_base_format(context.record.color_surface.colorFormat));
 
-    const SceGxmColorBaseFormat base_format = gxm::get_base_format(context.record.color_surface.colorFormat);
-    const GLenum surface_format = color::translate_internal_format(base_format);
+    const GLenum surface_format = color::translate_internal_format(get_image_format(context.record.color_surface.colorFormat));
 
     const bool both_side_fragment_program_disabled = (context.record.front_side_fragment_program_mode == SCE_GXM_FRAGMENT_PROGRAM_DISABLED)
         && ((context.record.back_side_fragment_program_mode == SCE_GXM_FRAGMENT_PROGRAM_DISABLED) || (context.record.two_sided == SCE_GXM_TWO_SIDED_DISABLED));
@@ -237,11 +248,40 @@ void draw(GLState &renderer, GLContext &context, const FeatureState &features, S
         }
     }
 
+    // The games set the viewport again only when it changes, but what draws in between (a scene that begins, the mask, the
+    // overlay) leaves the viewport of the host unknown, which may be the larger one of the last draw
+    if (!context.state_cache.viewport_valid) {
+        const auto &xy = context.record.viewport_xy;
+        if (context.record.viewport_flat)
+            sync_viewport_flat(renderer, context);
+        else
+            sync_viewport_real(renderer, context, xy[0], xy[1], context.record.z_offset, xy[2], xy[3], context.record.z_scale);
+    }
+
     shader::RenderVertUniformBlock &vert_ublock = context.current_vert_render_info;
     vert_ublock.viewport_flip = context.record.viewport_flip;
+    // the surface is twice as large with MSAA and no downscale
+    const bool has_msaa = context.render_target->multisample_mode;
+    const bool has_downscale = context.record.color_surface.downscale;
+    const float units_per_pixel = (has_msaa && !has_downscale) ? 2.0f : ((!has_msaa && has_downscale) ? 0.5f : 1.0f);
+    // OpenGL ES only has a viewport of whole pixels, which is not where that of a Vita is: its draws keep it
+    const bool float_viewport = !context.record.viewport_flat && context.state_cache.viewport_is_float;
+    const float guard_band = float_viewport
+        ? get_host_guard_band(context.record, units_per_pixel, renderer.res_multiplier, static_cast<float>(context.record.color_surface.width), static_cast<float>(context.record.color_surface.height), renderer.viewport_limits)
+        : 1.0f;
+    vert_ublock.viewport_flip[0] /= guard_band;
+    vert_ublock.viewport_flip[1] /= guard_band;
     vert_ublock.viewport_flag = (context.record.viewport_flat) ? 0.0f : 1.0f;
     vert_ublock.z_offset = context.record.z_offset;
     vert_ublock.z_scale = context.record.z_scale;
+    vert_ublock.viewport_x_offset = context.record.viewport_xy[0];
+    vert_ublock.viewport_y_offset = context.record.viewport_xy[1];
+    vert_ublock.viewport_x_scale = context.record.viewport_xy[2];
+    vert_ublock.viewport_y_scale = context.record.viewport_xy[3];
+    vert_ublock.units_per_pixel = units_per_pixel;
+    // the polygon mode is only for triangles
+    const bool draws_corners = context.record.front_polygon_mode == SCE_GXM_POLYGON_MODE_TRIANGLE_POINT && type != SCE_GXM_PRIMITIVE_LINES && type != SCE_GXM_PRIMITIVE_POINTS;
+    vert_ublock.corner_size = draws_corners ? static_cast<float>(context.record.line_width) * renderer.res_multiplier : 0.0f;
     vert_ublock.unclamped_depth = unclamped_depth ? 1.0f : 0.0f;
     vert_ublock.screen_width = static_cast<float>(context.record.color_surface.width);
     vert_ublock.screen_height = static_cast<float>(context.record.color_surface.height);
@@ -294,8 +334,6 @@ void draw(GLState &renderer, GLContext &context, const FeatureState &features, S
         context.cached_surface_lod = std::log2(renderer.res_multiplier);
     }
     frag_ublock.surface_lod = context.cached_surface_lod;
-    const bool has_msaa = context.render_target->multisample_mode;
-    const bool has_downscale = context.record.color_surface.downscale;
     if (has_msaa && !has_downscale)
         frag_ublock.res_multiplier *= 2;
     else if (!has_msaa && has_downscale)
@@ -330,8 +368,29 @@ void draw(GLState &renderer, GLContext &context, const FeatureState &features, S
     const std::size_t upload_count = expand_to_triangles ? (count > 2 ? (count - 2) * 3 : 0) : count;
     const std::size_t index_buffer_size = index_size * upload_count;
 
+    const bool use_float_blend_fb = use_raw_image && !context.record.is_maskupdate
+        && !fragment_program_gxp.is_frag_color_used()
+        && static_cast<const GLFragmentProgram *>(gxm_fragment_program.renderer_data.get())->blend_enabled;
+    GLuint float_blend_fb = 0;
+    if (use_float_blend_fb) {
+        float_blend_fb = renderer.surface_cache.retrieve_float_blend_framebuffer_handle(context.current_color_attachment, context.current_ds_attachment);
+        if (float_blend_fb) {
+            glBindFramebuffer(GL_FRAMEBUFFER, float_blend_fb);
+            if (features.support_texture_barrier)
+                glTextureBarrier();
+            // earlier draws may have stored the color through an image
+            if (features.should_use_shader_interlock())
+                glMemoryBarrier(GL_FRAMEBUFFER_BARRIER_BIT);
+        }
+    }
+
     // Restore context for normal draws
     const auto restore_state = [&]() {
+        if (float_blend_fb) {
+            if (features.support_texture_barrier)
+                glTextureBarrier();
+            glBindFramebuffer(GL_FRAMEBUFFER, context.current_framebuffer);
+        }
         if (context.record.is_maskupdate) {
             sync_depth_data(renderer, context.record);
             sync_stencil_data(context.record, mem);
@@ -379,7 +438,13 @@ void draw(GLState &renderer, GLContext &context, const FeatureState &features, S
         if (features.should_use_shader_interlock())
             glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_UPDATE_BARRIER_BIT);
         glActiveTexture(static_cast<GLenum>(GL_TEXTURE0 + std::countr_zero(used_mipmap_units)));
-        generate_surface_mipmaps(context.current_color_attachment, renderer.res_multiplier);
+        // the unit may sample the sRGB view sync_texture bound, which shares the mips of the storage
+        // and must average them decoded
+        GLint sampled_texture = 0;
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &sampled_texture);
+        const GLuint view = renderer.surface_cache.srgb_view_of(context.current_color_attachment);
+        generate_surface_mipmaps((view && static_cast<GLuint>(sampled_texture) == view) ? view : context.current_color_attachment, renderer.res_multiplier);
+        glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(sampled_texture));
     }
 
     // The shader reads the color attachment whenever it uses the fragment color, so writes from the previous draws
@@ -411,6 +476,33 @@ void draw(GLState &renderer, GLContext &context, const FeatureState &features, S
         }
     }
 
+    GLuint visibility_query = 0;
+    if (counts_visibility && both_side_fragment_program_disabled && fragment_program_gxp.is_discard_used()) {
+        // the disabled program still runs here, its discards must not hide the samples
+        context.visibility_queries.push_back({ context.visibility_buffer + context.visibility_index, context.visibility_increment, 0 });
+    } else if (counts_visibility) {
+        if (renderer.free_visibility_queries.empty()) {
+            glGenQueries(1, &visibility_query);
+        } else {
+            visibility_query = renderer.free_visibility_queries.back();
+            renderer.free_visibility_queries.pop_back();
+        }
+        context.visibility_queries.push_back({ context.visibility_buffer + context.visibility_index, context.visibility_increment, visibility_query });
+        glBeginQuery(GL_SAMPLES_PASSED, visibility_query);
+    }
+
+#ifndef __ANDROID__
+    if (auto &cache = context.state_cache; float_viewport && guard_band != cache.viewport_growth) {
+        const GLfloat *const viewport = cache.viewport_float;
+        glViewportIndexedf(0, viewport[0] - viewport[2] * (guard_band - 1.0f) * 0.5f, viewport[1] - viewport[3] * (guard_band - 1.0f) * 0.5f, viewport[2] * guard_band, viewport[3] * guard_band);
+        cache.viewport_growth = guard_band;
+    }
+#endif
+    // the viewport may reach past the band, the scissor ends the draw at its pixels
+    std::array<int32_t, 4> band;
+    const bool has_band = float_viewport && get_guard_band_pixels(context.record, units_per_pixel, renderer.res_multiplier, band);
+    sync_scissor(context, has_band ? &band : nullptr);
+
     // Draw.
     if (order_primitives) {
         const std::size_t per_primitive = mode == GL_POINTS ? 1 : (mode == GL_LINES ? 2 : 3);
@@ -426,10 +518,15 @@ void draw(GLState &renderer, GLContext &context, const FeatureState &features, S
         glDrawElementsInstancedBaseVertex(mode, static_cast<GLsizei>(count), gl_type, reinterpret_cast<const void *>(index_gpu_ptr.second), instance_count, base_vertex);
     }
 
+    if (visibility_query)
+        glEndQuery(GL_SAMPLES_PASSED);
+
     restore_state();
 
     context.last_draw_vertex_program_hash = vert_hash;
     context.last_draw_fragment_program_hash = frag_hash;
+    if (context.record.color_surface.gamma)
+        renderer.surface_cache.flush_srgb_attachment(context.current_color_attachment);
 
     context.vertex_stream_ring_buffer.draw_call_done();
     context.index_stream_ring_buffer.draw_call_done();

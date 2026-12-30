@@ -584,8 +584,8 @@ void TextureCache::import_upload_texture() {
                 upload_texture_impl(current_info->format, width, height, mip, mip_data, is_cube + face, align(width, block_width));
 
                 // on to the next mip
-                width /= 2;
-                height /= 2;
+                width = std::max(width / 2, 1U);
+                height = std::max(height / 2, 1U);
             }
         }
     } else {
@@ -604,6 +604,10 @@ void TextureCache::import_done() {
             imported_texture_decoded = nullptr;
         }
     }
+}
+
+bool TextureCache::is_other_format_bound() const {
+    return current_info && current_info->is_imported && current_info->format != gxm::get_base_format(gxm::get_format(current_info->texture));
 }
 
 void TextureCache::free_dds_descriptor() {

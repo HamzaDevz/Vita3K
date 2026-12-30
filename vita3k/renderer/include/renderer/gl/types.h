@@ -32,8 +32,8 @@
 #include <atomic>
 #include <map>
 #include <memory>
-#include <optional>
 #include <string>
+#include <tuple>
 #include <vector>
 
 // Our glad build does not expose GL_ARB_parallel_shader_compile / GL_KHR_parallel_shader_compile,
@@ -211,7 +211,15 @@ struct GLStateCache {
 
     bool scissor_enabled = false;
     GLint scissor[4] = { 0, 0, 0, 0 };
+    // The region clip, which the scissor set is, or what the guard band leaves of it (see sync_scissor)
+    bool region_enabled = false;
+    GLint region[4] = { 0, 0, 0, 0 };
     GLint viewport[4] = { 0, 0, 0, 0 };
+    GLfloat viewport_float[4] = { 0, 0, 0, 0 };
+    // which of the two the viewport was last set from
+    bool viewport_is_float = false;
+    // How many times larger than viewport_float, around its center, the viewport set is (see get_host_guard_band)
+    GLfloat viewport_growth = 1.0f;
 
     GLenum polygon_mode = GL_FILL;
     GLfloat line_width = 1.0f;
@@ -264,7 +272,22 @@ struct GLContext : public renderer::Context {
     bool last_depth_replacement = false;
     GLuint current_framebuffer{ 0 };
     GLuint current_color_attachment{ 0 };
-    GLuint current_framebuffer_height{ 0 };
+    GLuint current_ds_attachment{ 0 };
+
+    struct VisibilityQuery {
+        Ptr<uint32_t> slot;
+        bool increment;
+        GLuint query;
+    };
+    Ptr<uint32_t> visibility_buffer;
+    uint32_t visibility_size = 0;
+    int32_t visibility_index = -1;
+    bool visibility_enable = false;
+    uint32_t visibility_requested_index = 0;
+    bool visibility_increment = false;
+    std::vector<VisibilityQuery> visibility_queries;
+    // Before the first draw of the scene
+    bool clear_depth_stencil_pending = false;
 
     uint64_t bound_vertex_program_id = 0;
     uint32_t enabled_attrib_mask = 0;
@@ -307,20 +330,16 @@ struct GLContext : public renderer::Context {
     std::vector<size_t> self_sampling_indices;
     // fragment texture units that filter the self-sampled color attachment through its mips
     std::uint32_t self_sampling_mipmap_units = 0;
-    // indexed by the gamma mode of the texture
-    GLObjectArray<2> point_surface_samplers;
+    // by gamma mode and U/V wrap modes of the texture
+    std::map<std::tuple<bool, GLenum, GLenum>, GLuint> point_surface_samplers;
 
     explicit GLContext();
-    ~GLContext() override = default;
+    ~GLContext() override;
 };
 
 struct GLShaderStatics {
     ExcludedUniforms excluded_uniforms;
     UniformTypes uniform_types;
-
-    // Initialized lazily on the render thread, after the base program hash is set.
-    std::optional<Sha256Hash> depth_replacement_hash;
-    const Sha256Hash &get_hash(const Sha256Hash &base_hash, bool depth_replacement);
 };
 
 struct GLFragmentProgram : public renderer::FragmentProgram {
@@ -352,6 +371,9 @@ struct GLVertexProgram : public renderer::VertexProgram {
 struct GLRenderTarget : public renderer::RenderTarget {
     uint16_t width;
     uint16_t height;
+    // a 4x MSAA target can be drawn without downscale to surfaces twice as big
+    uint16_t mask_width;
+    uint16_t mask_height;
     GLObjectArray<1> maskbuffer;
     GLObjectArray<1> masktexture;
     GLObjectArray<2> attachments;
