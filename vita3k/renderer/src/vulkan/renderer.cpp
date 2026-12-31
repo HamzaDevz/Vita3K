@@ -830,7 +830,8 @@ bool VKState::create(std::unique_ptr<renderer::State> &state, const Config &conf
         }
         // shaderFloat16 is only enabled along with FSR. AMD rounds halves to nearest without float controls. Elsewhere,
         // packHalf2x16 may truncate, where a Vita rounds each half to the nearest even.
-        features.use_f16_conversion = support_fsr && (features.f16_float_controls || physical_device_properties.vendorID == 0x1002);
+        // The stock Adreno driver fails to create any pipeline whose shaders convert halves with OpFConvert (ErrorUnknown).
+        features.use_f16_conversion = support_fsr && !is_adreno_stock && (features.f16_float_controls || physical_device_properties.vendorID == 0x1002);
         if (features.use_f16_conversion)
             LOG_INFO("Converting halves with OpFConvert{}", features.f16_float_controls ? ", rounding to nearest even with float controls" : "");
 
