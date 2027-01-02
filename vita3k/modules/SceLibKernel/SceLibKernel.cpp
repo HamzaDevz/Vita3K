@@ -43,6 +43,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <span>
+#include <string_view>
 #include <type_traits>
 #include <unordered_map>
 
@@ -713,12 +714,19 @@ EXPORT(int, sceIoMkdirAsync) {
     return UNIMPLEMENTED();
 }
 
+// Loads that are faster than the console's make some games race with themselves
+static int title_loading_delay(std::string_view title_id) {
+    // Soul Sacrifice Delta: corrupts its heap when a quest loads, about one time in six
+    return title_id == "PCSA00152" ? 20 : 0;
+}
+
 EXPORT(SceUID, sceIoOpen, Ptr<const char> file, const int flags, const SceMode mode) {
     TRACY_FUNC(sceIoOpen, file, flags, mode);
     // The delay is a wait of the thread, as a slow open would be, instead of a sleep of its host thread
-    if (emuenv.cfg.current_config.file_loading_delay > 0) {
+    const int delay = std::max(emuenv.cfg.current_config.file_loading_delay, title_loading_delay(emuenv.io.title_id));
+    if (delay > 0) {
         const ThreadStateRef thread = emuenv.kernel.get_thread(thread_id);
-        const Deadline deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(emuenv.cfg.current_config.file_loading_delay);
+        const Deadline deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(delay);
         static_cast<void>(thread->delay_until(deadline, false));
     }
     const GuestStackAlloc block(*emuenv.kernel.get_thread(thread_id)->cpu, sizeof(_sceIoPathOpt));
