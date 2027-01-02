@@ -615,6 +615,9 @@ bool CpuReadWatch::should_store(State &state, MemState &mem, const SurfaceDesc &
     // Nothing tells which surfaces the CPU uses
     if (!state.can_protect_memory)
         return !state.disable_surface_sync;
+    // The player turned the copies off, and those of a surface whose pages the game shares with other data never end
+    if (state.disable_surface_sync && state.current_backend == Backend::Vulkan)
+        return false;
 
     const std::lock_guard<std::mutex> lock(mutex);
     Surface &watched = get_surface(surface);
