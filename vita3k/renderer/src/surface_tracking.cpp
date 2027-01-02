@@ -579,8 +579,15 @@ void CpuReadWatch::watch_locked(State &state, MemState &mem, Surface &watched) {
     const Address begin = watched.desc.address;
     const Address end = watched.desc.end();
     // The partial pages at both ends are watched too
-    const Address protect_begin = align_down(begin, mem.host_page_size);
-    const Address protect_end = align(end, mem.host_page_size);
+    Address protect_begin = align_down(begin, mem.host_page_size);
+    Address protect_end = align(end, mem.host_page_size);
+    // Except with the copies turned off: the game using its data next to the surface would start copies that never end
+    const Address inner_begin = align(begin, mem.host_page_size);
+    const Address inner_end = align_down(end, mem.host_page_size);
+    if (state.disable_surface_sync && state.current_backend == Backend::Vulkan && inner_begin < inner_end) {
+        protect_begin = inner_begin;
+        protect_end = inner_end;
+    }
 
     // The surface may have shrunk since the pages were protected
     watched.access->end = end;
@@ -615,8 +622,10 @@ bool CpuReadWatch::should_store(State &state, MemState &mem, const SurfaceDesc &
     // Nothing tells which surfaces the CPU uses
     if (!state.can_protect_memory)
         return !state.disable_surface_sync;
-    // The player turned the copies off, and those of a surface whose pages the game shares with other data never end
-    if (state.disable_surface_sync && state.current_backend == Backend::Vulkan)
+    // With the copies turned off, only the linear color surfaces that the CPU reads get them: Gravity Rush takes its exposure
+    // from one
+    const bool color_only = state.disable_surface_sync && state.current_backend == Backend::Vulkan;
+    if (color_only && (surface.samples || surface.layout != layout::Type::Linear))
         return false;
 
     const std::lock_guard<std::mutex> lock(mutex);
