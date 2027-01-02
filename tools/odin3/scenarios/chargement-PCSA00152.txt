@@ -1,0 +1,75 @@
+# Soul Sacrifice Delta 1.30 (PCSA00152): only the load of the first quest, where a merge closed the game
+title PCSA00152
+patch PCSA00152-60fps
+wait 45
+shot title
+btn cross     # Press any button
+wait 5
+btn cross     # Continue
+wait 5
+btn cross     # Sauvegarde 1
+wait 4
+btn right     # Yes
+btn cross
+wait 12
+btn cross     # Loading complete
+wait 20
+shot loaded
+# The hub: open Librom, read Mad Chronicle from its first page to the first quest (extra presses land on the quest's
+# loading screen), wait out the quest's 40 s intro, turn its tutorial pages, then fight
+btn cross     # Librom / Log & Settings
+wait 3
+btn cross     # Librom
+wait 4
+btn cross
+wait 3
+btn cross
+wait 3
+btn cross
+wait 3
+btn cross     # Mad Chronicle
+wait 4
+btn cross     # Ch. I
+wait 9
+btn cross
+wait 3
+btn cross
+wait 3
+btn cross
+wait 3
+btn cross
+wait 3
+btn cross
+wait 3
+btn cross
+wait 3
+btn cross
+wait 3
+btn cross
+wait 3
+btn cross
+wait 3
+btn cross
+wait 3
+btn cross
+wait 3
+btn cross
+wait 3
+btn cross
+wait 3
+btn cross
+wait 3
+btn cross
+wait 3
+btn cross
+wait 3
+wait 45
+btn cross
+wait 3
+btn cross
+wait 3
+btn cross
+wait 3
+btn cross
+wait 3
+shot fin
