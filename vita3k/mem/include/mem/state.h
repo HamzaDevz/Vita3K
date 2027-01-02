@@ -93,4 +93,5 @@ struct MemState {
     std::map<uintptr_t, MemExternalMapping, std::greater<>> external_mapping;
 
     std::atomic_flag invalid_access_logged;
+    std::atomic<uint32_t> invalid_accesses{ 0 };
 };

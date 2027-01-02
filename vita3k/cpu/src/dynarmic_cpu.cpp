@@ -95,6 +95,8 @@ public:
 };
 
 static constexpr bool LOG_INVALID_ACCESS = false;
+static constexpr uint32_t MAX_LOGGED_INVALID_ACCESSES = 64;
+static constexpr uint32_t MAX_INVALID_ACCESSES = 100000;
 
 // Why the JIT halts, as the mask Run() and Step() return
 static constexpr Dynarmic::HaltReason HALT_STOP = Dynarmic::HaltReason::UserDefined1;
@@ -134,10 +136,19 @@ public:
         }
     }
 
-    // Logs the access to addr and stops the guest code with a fault
+    // Logs the access to addr. Games survive a few of them, one that makes them without end is stuck and gets a fault
     void fault(const char *access, Dynarmic::A32::VAddr addr) {
         MemState &mem = cpu.mem;
         const uint32_t pc = cpu.get_pc();
+        const uint32_t count = mem.invalid_accesses.fetch_add(1);
+        if (count >= MAX_INVALID_ACCESSES) {
+            if (count == MAX_INVALID_ACCESSES)
+                LOG_CRITICAL("The app made {} invalid accesses, ending it", count);
+            cpu.jit->HaltExecution(HALT_FAULT);
+            return;
+        }
+        if (count >= MAX_LOGGED_INVALID_ACCESSES)
+            return;
         if (LOG_INVALID_ACCESS) {
             LOG_ERROR("Invalid {} at 0x{:x}\n{}", access, addr, cpu.get_context().description());
             if (pc < mem.host_page_size)
@@ -149,7 +160,6 @@ public:
         } else {
             LOG_ERROR("Invalid {} at 0x{:x} by thread {} (pc 0x{:x})", access, addr, cpu.thread_id, pc);
         }
-        cpu.jit->HaltExecution(HALT_FAULT);
     }
 
     template <typename T>

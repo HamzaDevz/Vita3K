@@ -85,6 +85,7 @@ bool init(MemState &state, const bool use_page_table) {
     assert(state.host_page_size >= GUEST_PAGE_SIZE);
 
     state.invalid_access_logged.clear();
+    state.invalid_accesses = 0;
 
     void *preferred_address = reinterpret_cast<void *>(1ULL << 34);
 
