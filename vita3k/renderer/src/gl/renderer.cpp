@@ -49,7 +49,6 @@
 #include <array>
 #include <cstring>
 #include <future>
-#include <map>
 #include <mutex>
 #include <optional>
 #include <string_view>
@@ -69,7 +68,7 @@ GLContext::GLContext()
 }
 
 GLContext::~GLContext() {
-    for (const auto &query : visibility_queries) {
+    for (const VisibilityQuery &query : visibility_queries) {
         if (query.query)
             glDeleteQueries(1, &query.query);
     }
@@ -244,12 +243,12 @@ bool create(std::unique_ptr<State> &state, const Config &config) {
     glGetIntegerv(GL_NUM_EXTENSIONS, &total_extensions);
 
     bool support_amd_half_float = false;
+    bool support_buffer_storage_es = false;
     std::unordered_map<std::string, bool *> check_extensions = {
         { "GL_ARB_fragment_shader_interlock", &gl_state.features.support_shader_interlock },
         { "GL_ARB_texture_barrier", &gl_state.features.support_texture_barrier },
         { "GL_EXT_shader_framebuffer_fetch", &gl_state.features.direct_fragcolor },
         { "GL_ARB_gl_spirv", &gl_state.features.spirv_shader },
-        { "GL_ARB_get_texture_sub_image", &gl_state.features.support_get_texture_sub_image },
         { "GL_EXT_shader_image_load_formatted", &gl_state.features.support_unknown_format },
         { "GL_EXT_texture_sRGB_decode", &gl_state.surface_cache.support_srgb_decode },
 #ifndef __ANDROID__
@@ -263,6 +262,7 @@ bool create(std::unique_ptr<State> &state, const Config &config) {
         { "GL_ARB_clip_control", &gl_state.features.support_zero_to_one_depth },
 #endif
         { "GL_AMD_gpu_shader_half_float", &support_amd_half_float },
+        { "GL_EXT_buffer_storage", &support_buffer_storage_es },
     };
 
     for (int i = 0; i < total_extensions; i++) {
@@ -275,6 +275,10 @@ bool create(std::unique_ptr<State> &state, const Config &config) {
         }
     }
 
+    // glad doesn't load the function of the extension for OpenGL ES
+    if (!glBufferStorage && support_buffer_storage_es)
+        glad_glBufferStorage = reinterpret_cast<PFNGLBUFFERSTORAGEPROC>(s_frame->get_proc_address("glBufferStorageEXT"));
+
     if (gl_state.surface_cache.support_unclamped_depth) {
         gl_state.clear_depth_unclamped = reinterpret_cast<decltype(gl_state.clear_depth_unclamped)>(s_frame->get_proc_address("glClearDepthdNV"));
         gl_state.surface_cache.support_unclamped_depth = gl_state.clear_depth_unclamped != nullptr;
@@ -285,7 +289,13 @@ bool create(std::unique_ptr<State> &state, const Config &config) {
     gl_state.support_vertex_attrib_binding = glBindVertexBuffer && glVertexAttribFormat && glVertexAttribIFormat && glVertexAttribBinding && glVertexBindingDivisor;
 #endif
 
+    // Only OpenGL ES lacks this function
+    gl_state.counts_visible_pixels = glGetQueryObjectiv != nullptr;
+
 #ifndef __ANDROID__
+    // glReadPixels would clamp the negative values of signed surfaces to 0
+    glClampColor(GL_CLAMP_READ_COLOR, GL_FALSE);
+
     // Depth clamped to 0 must stay exactly 0, which the [-1,1] remap in the shader does not guarantee
     if (gl_state.features.support_zero_to_one_depth && glClipControl)
         glClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE);
@@ -431,6 +441,10 @@ bool create(GLState &state, std::unique_ptr<RenderTarget> &rt, const SceGxmRende
 
     render_target->attachments.init(glGenTextures, glDeleteTextures);
 
+    // a scene can be open, it still needs what is bound
+    GLint previous_texture = 0;
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &previous_texture);
+
     glBindTexture(GL_TEXTURE_2D, render_target->attachments[0]);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, render_target->width, render_target->height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
@@ -453,13 +467,16 @@ bool create(GLState &state, std::unique_ptr<RenderTarget> &rt, const SceGxmRende
         glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, render_target->mask_width, render_target->mask_height);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        GLint previous_framebuffer = 0;
+        glGetIntegerv(GL_FRAMEBUFFER_BINDING, &previous_framebuffer);
         glBindFramebuffer(GL_FRAMEBUFFER, render_target->maskbuffer[0]);
         glFramebufferTexture(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, render_target->masktexture[0], 0);
         GLenum drawbuffers[1] = { GL_COLOR_ATTACHMENT0 };
         glDrawBuffers(1, drawbuffers);
-        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glBindFramebuffer(GL_FRAMEBUFFER, previous_framebuffer);
     }
 
+    glBindTexture(GL_TEXTURE_2D, previous_texture);
     return true;
 }
 
@@ -955,26 +972,6 @@ bool GLState::load_color_surface(MemState &mem, GLuint texture, const SurfaceDes
     return true;
 }
 
-void GLState::write_visibility_results(MemState &mem, const std::vector<GLContext::VisibilityQuery> &queries) {
-    // same results as the Vulkan reduction: samples are summed with INCREMENT, SET only writes 1 when visible
-    std::map<Address, uint32_t> results;
-    for (const auto &query : queries) {
-        // a draw dropped while its program was compiling is counted as visible
-        GLuint samples = 1;
-        if (query.query) {
-            glGetQueryObjectuiv(query.query, GL_QUERY_RESULT, &samples);
-            free_visibility_queries.push_back(query.query);
-        }
-        uint32_t &result = results[query.slot.address()];
-        if (query.increment)
-            result += samples;
-        else if (samples != 0)
-            result = 1;
-    }
-    for (const auto &[address, result] : results)
-        *Ptr<uint32_t>(address).get(mem) = result;
-}
-
 void GLState::end_scene(renderer::Context &scene_context, MemState &mem, const SurfaceDesc &surface, bool store, bool watch_reads) {
     GLContext &context = static_cast<GLContext &>(scene_context);
 
@@ -988,19 +985,6 @@ void GLState::end_scene(renderer::Context &scene_context, MemState &mem, const S
         return;
 
     completions.push(GpuWait{ reinterpret_cast<uintptr_t>(glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0)) });
-
-    // the visibility results must be in memory when the game sees the scene end
-    if (!context.visibility_queries.empty()) {
-        // a texture over the slots waits for the results
-        const auto [first, last] = std::ranges::minmax(context.visibility_queries, {}, [](const auto &query) { return query.slot.address(); });
-        const Address begin = first.slot.address();
-        const Address end = last.slot.address() + sizeof(uint32_t);
-        completions.push(HostWork{ [this, &mem, queries = std::move(context.visibility_queries)]() {
-                                      write_visibility_results(mem, queries);
-                                  },
-            begin, end });
-        context.visibility_queries.clear();
-    }
 
     if (color_store) {
         color_store->watch_reads = watch_reads;
@@ -1019,6 +1003,13 @@ void GLState::store_surface(const SurfaceDesc &surface) {
     store->watch_reads = disable_surface_sync;
     completions.push(GpuWait{ reinterpret_cast<uintptr_t>(glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0)) });
     completions.push(std::move(*store));
+}
+
+uint32_t GLState::take_query_result(uint32_t query) {
+    GLuint result = 0;
+    glGetQueryObjectuiv(query, GL_QUERY_RESULT, &result);
+    free_visibility_queries.push_back(query);
+    return result;
 }
 
 bool GLState::wait_fence(uint64_t fence, bool wait) {
@@ -1247,7 +1238,7 @@ std::vector<uint32_t> GLState::dump_frame(DisplayState &display, uint32_t &width
 
     width = static_cast<uint32_t>(frame.image_size.x * res_multiplier);
     height = static_cast<uint32_t>(frame.image_size.y * res_multiplier);
-    return surface_cache.dump_frame(frame.base, width, height, frame.pitch, res_multiplier, features.support_get_texture_sub_image);
+    return surface_cache.dump_frame(frame.base, width, height, frame.pitch, res_multiplier);
 }
 
 int GLState::get_supported_filters() {

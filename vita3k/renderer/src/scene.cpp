@@ -15,7 +15,10 @@
 // with this program; if not, write to the Free Software Foundation, Inc.,
 // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 
+#include <algorithm>
+#include <cmath>
 #include <memory>
+#include <utility>
 
 #include <gxm/types.h>
 #include <renderer/color_store.h>
@@ -230,19 +233,50 @@ COMMAND(handle_set_context) {
 }
 
 void signal_notifications(State &state, MemState &mem, const SceGxmNotification &vertex_notification, const SceGxmNotification &fragment_notification) {
-    if (!vertex_notification.address && !fragment_notification.address)
-        return;
-
     std::unique_lock<std::mutex> lock(state.notification_mutex);
 
     if (vertex_notification.address)
         *vertex_notification.address.get(mem) = vertex_notification.value;
     if (fragment_notification.address)
         *fragment_notification.address.get(mem) = fragment_notification.value;
+    state.signal_count++;
 
     // unlocking before a notify should be faster
     lock.unlock();
     state.notification_ready.notify_all();
+}
+
+// Changes the counters of the visibility tests of a scene once the GPU is done with it
+static void push_visibility_results(State &state, MemState &mem, Context &context) {
+    if (context.visibility_queries.empty())
+        return;
+
+    const auto [first, last] = std::ranges::minmax(context.visibility_queries, {}, [](const VisibilityQuery &query) { return query.counter.address(); });
+    const Address begin = first.counter.address();
+    const Address end = last.counter.address() + sizeof(uint32_t);
+    // The counters can share pages with surfaces
+    store_skipped_surfaces(state, mem, begin, end);
+    // With surface sync, memory has every pixel of a surface, while its image doesn't have the counters
+    if (!state.disable_surface_sync)
+        state.surface_writes.mark_written(begin, end, 0);
+
+    // All samples of a multisampled scene count, while the host counts the pixels of its images
+    const auto [samples_x, samples_y] = get_samples(context);
+    const auto [width, height] = context.get_drawn_size();
+    const float pixels_per_sample = state.res_multiplier * state.res_multiplier * width / samples_x * height / samples_y;
+    state.completions.push(HostWork{ [&state, &mem, pixels_per_sample, queries = std::exchange(context.visibility_queries, {})]() {
+                                        for (const VisibilityQuery &query : queries) {
+                                            const uint32_t pixels = query.query ? state.take_query_result(query.query) : 1;
+                                            if (pixels == 0)
+                                                continue;
+                                            // Without a count of its pixels, a visible draw counts as one sample
+                                            const bool counted = query.query && state.counts_visible_pixels;
+                                            const uint32_t samples = counted ? static_cast<uint32_t>(std::ceil(pixels / pixels_per_sample)) : 1;
+                                            uint32_t &counter = *query.counter.get(mem);
+                                            counter = query.increment ? counter + samples : 1;
+                                        }
+                                    },
+        begin, end });
 }
 
 COMMAND(handle_sync_surface_data) {
@@ -275,6 +309,8 @@ COMMAND(handle_sync_surface_data) {
         if (store_samples || !renderer.disable_surface_sync)
             renderer.surface_writes.mark_samples_stored(*samples);
     }
+    // After the stores of the scene, which would overwrite counters in the same memory
+    push_visibility_results(renderer, mem, *render_context);
 
 #if DEBUG_FRAMEBUFFER
     // Before the notification, the game can use the memory for something else after it
@@ -297,25 +333,22 @@ COMMAND(handle_sync_surface_data) {
     }
 #endif
 
-    if (vertex_notification.address || fragment_notification.address)
-        renderer.completions.push(NotificationSignal{ vertex_notification, fragment_notification });
+    // Also without any notification, a thread may wait for the end of the scene itself
+    renderer.completions.push(NotificationSignal{ vertex_notification, fragment_notification });
     renderer.completions.run(renderer, mem, false);
 }
 
 COMMAND(handle_mid_scene_flush) {
     TRACY_FUNC_COMMANDS(handle_mid_scene_flush);
-
-    if (!renderer.features.enable_memory_mapping) {
-        // handle it like a simple notification
-        cmd_handle_notification(renderer, mem, config, helper, features, render_context);
-        return;
-    }
-
     const SceGxmNotification notification = helper.pop<SceGxmNotification>();
-    if (renderer.current_backend == Backend::Vulkan) {
+
+    if (renderer.features.enable_memory_mapping && renderer.current_backend == Backend::Vulkan)
         vulkan::mid_scene_flush(*reinterpret_cast<vulkan::VKContext *>(render_context), notification);
-        if (notification.address)
-            renderer.completions.push(NotificationSignal{ notification, {} });
+
+    // Without a notification nothing waits for this part of the scene
+    if (notification.address) {
+        renderer.completions.push(NotificationSignal{ notification, {} });
+        renderer.completions.run(renderer, mem, false);
     }
 }
 

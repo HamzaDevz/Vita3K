@@ -583,17 +583,15 @@ void sync_texture(GLState &state, GLContext &context, MemState &mem, std::size_t
             context.self_sampling_mipmap_units &= ~(1U << index);
 
         if (can_be_surface) {
-            SceGxmColorBaseFormat format_target_of_texture;
-
             const std::uint16_t width = static_cast<std::uint16_t>(texture_width);
             const std::uint16_t height = static_cast<std::uint16_t>(texture_height);
 
-            if (source.color && renderer::texture::convert_base_texture_format_to_base_color_format(base_format, format_target_of_texture)) {
+            if (const auto color_format = gxm::get_color_format(base_format); source.color && color_format) {
                 std::uint32_t swizz_raw = 0;
-                texture_as_surface = state.surface_cache.retrieve_color_surface_as_texture(state, source.color, texture, format_target_of_texture, swizz_raw);
+                texture_as_surface = state.surface_cache.retrieve_color_surface_as_texture(state, source.color, texture, *color_format, swizz_raw);
 
-                swizzle_surface = color::translate_swizzle(static_cast<SceGxmColorFormat>(format_target_of_texture | swizz_raw));
-                only_nearest = color::is_write_surface_non_linearity_filtering(format_target_of_texture);
+                swizzle_surface = color::translate_swizzle(static_cast<SceGxmColorFormat>(*color_format | swizz_raw));
+                only_nearest = color::is_write_surface_non_linearity_filtering(*color_format);
                 filterable_surface = (texture_as_surface != 0) && !only_nearest;
 
                 if (texture_as_surface && texture.gamma_mode) {
@@ -1051,23 +1049,6 @@ void sync_vertex_streams_and_attributes(const GLState &renderer, GLContext &cont
         }
     }
     glBindBuffer(GL_ARRAY_BUFFER, 0);
-}
-
-void sync_visibility_buffer(GLContext &context, Ptr<uint32_t> buffer, uint32_t stride) {
-    context.visibility_buffer = buffer;
-    context.visibility_size = static_cast<uint32_t>(stride / sizeof(uint32_t));
-    sync_visibility_index(context, context.visibility_enable, context.visibility_requested_index, context.visibility_increment);
-}
-
-void sync_visibility_index(GLContext &context, bool enable, uint32_t index, bool is_increment) {
-    context.visibility_enable = enable;
-    context.visibility_requested_index = index;
-    if (enable && context.visibility_buffer && index >= context.visibility_size) {
-        LOG_WARN_ONCE("Using visibility index {} which is too big for the buffer", index);
-        index = 0;
-    }
-    context.visibility_index = (enable && (!context.visibility_buffer || index < context.visibility_size)) ? static_cast<int32_t>(index) : -1;
-    context.visibility_increment = is_increment;
 }
 
 } // namespace renderer::gl

@@ -165,13 +165,6 @@ VKContext::~VKContext() {
             LOG_ERROR("Could not wait for a submission before destroying the context");
     }
     std::erase(state.contexts, this);
-    for (auto pool : visibility_query_pools)
-        state.device.destroy(pool);
-    visibility_buffers.clear();
-    state.device.destroy(visibility_pipeline);
-    state.device.destroy(visibility_pipeline_layout);
-    state.device.destroy(visibility_descriptor_layout);
-    state.device.destroy(visibility_shader);
 
     state.device.destroy(global_descriptor_pool);
     global_descriptor_pool = nullptr;
@@ -314,8 +307,7 @@ bool create(std::unique_ptr<FragmentProgram> &fp, VKState &state, const SceGxmPr
     VKFragmentProgram *fp_vk = reinterpret_cast<VKFragmentProgram *>(fp.get());
 
     // Translate blending.
-    // programs using native color can't use traditional blending
-    if (blend != nullptr && !program.is_native_color()) {
+    if (blend != nullptr) {
         vk::ColorComponentFlags color_mask{};
         if (blend->colorMask & SCE_GXM_COLOR_MASK_R)
             color_mask |= vk::ColorComponentFlagBits::eR;

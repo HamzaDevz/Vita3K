@@ -69,11 +69,18 @@ COMMAND_SET_STATE(region_clip) {
         // A scene only draws to its valid region, whatever the mode is
         GxmRecordState &record = render_context->record;
         const auto [width, height] = render_context->get_drawn_size();
-        const SceIVector2 last{ static_cast<SceInt>(width) - 1, static_cast<SceInt>(height) - 1 };
+        SceIVector2 last{ static_cast<SceInt>(width) - 1, static_cast<SceInt>(height) - 1 };
         if (record.region_clip_mode == SCE_GXM_REGION_CLIP_NONE) {
             record.region_clip_mode = SCE_GXM_REGION_CLIP_OUTSIDE;
             record.region_clip_min = {};
             record.region_clip_max = last;
+        }
+        // The clip of the surface is in its pixels. The GPU only limits the color with it, here also the depth of draws.
+        if (const SceGxmColorSurface &surface = record.color_surface; surface.data) {
+            record.region_clip_min.x = std::max<SceInt>(record.region_clip_min.x, surface.clip_x_min);
+            record.region_clip_min.y = std::max<SceInt>(record.region_clip_min.y, surface.clip_y_min);
+            last.x = std::min<SceInt>(last.x, surface.clip_x_max);
+            last.y = std::min<SceInt>(last.y, surface.clip_y_max);
         }
         // A clip outside of it is empty
         record.region_clip_max.x = std::max(std::min(record.region_clip_max.x, last.x), record.region_clip_min.x - 1);
@@ -535,27 +542,26 @@ COMMAND_SET_STATE(fragment_program_enable) {
 
 COMMAND_SET_STATE(visibility_buffer) {
     TRACY_FUNC_COMMANDS_SET_STATE(visibility_buffer);
-    const Ptr<uint32_t> buffer = helper.pop<Ptr<uint32_t>>();
-    const uint32_t stride = helper.pop<uint32_t>();
-
-    if (renderer.current_backend == Backend::Vulkan) {
-        vulkan::sync_visibility_buffer(*reinterpret_cast<vulkan::VKContext *>(render_context), buffer, stride);
-    } else {
-        gl::sync_visibility_buffer(*reinterpret_cast<gl::GLContext *>(render_context), buffer, stride);
-    }
+    render_context->record.visibility_buffer = helper.pop<Ptr<uint32_t>>();
+    render_context->record.visibility_counters = helper.pop<uint32_t>() / sizeof(uint32_t);
 }
 
-COMMAND_SET_STATE(visibility_index) {
-    TRACY_FUNC_COMMANDS_SET_STATE(visibility_index);
-    const uint32_t index = helper.pop<uint32_t>();
-    const bool enable = helper.pop<bool>();
-    const bool is_increment = helper.pop<bool>();
+COMMAND_SET_STATE(visibility_test) {
+    TRACY_FUNC_COMMANDS_SET_STATE(visibility_test);
+    const bool is_front = helper.pop<bool>();
+    GxmVisibilityTest &test = is_front ? render_context->record.front_visibility_test : render_context->record.back_visibility_test;
+    test = helper.pop<GxmVisibilityTest>();
+}
 
-    if (renderer.current_backend == Backend::Vulkan) {
-        vulkan::sync_visibility_index(*reinterpret_cast<vulkan::VKContext *>(render_context), enable, index, is_increment);
-    } else {
-        gl::sync_visibility_index(*reinterpret_cast<gl::GLContext *>(render_context), enable, index, is_increment);
-    }
+std::optional<VisibilityQuery> get_visibility_query(const GxmRecordState &record, const MemState &mem) {
+    // The test of the back counts both sides when drawing two sided
+    const GxmVisibilityTest &test = record.two_sided == SCE_GXM_TWO_SIDED_ENABLED ? record.back_visibility_test : record.front_visibility_test;
+    if (!test.enabled || !record.visibility_buffer || record.fragment_program.get(mem)->is_maskupdate)
+        return std::nullopt;
+    if (test.index < record.visibility_counters)
+        return VisibilityQuery{ record.visibility_buffer + test.index, test.increment };
+    LOG_WARN_ONCE("Using visibility index {} which is too big for the buffer", test.index);
+    return VisibilityQuery{ record.visibility_buffer, test.increment };
 }
 
 COMMAND(handle_set_state) {
@@ -581,7 +587,7 @@ COMMAND(handle_set_state) {
         { GXMState::UniformBuffer, cmd_set_state_uniform_buffer },
         { GXMState::FragmentProgramEnable, cmd_set_state_fragment_program_enable },
         { GXMState::VisibilityBuffer, cmd_set_state_visibility_buffer },
-        { GXMState::VisibilityIndex, cmd_set_state_visibility_index }
+        { GXMState::VisibilityTest, cmd_set_state_visibility_test }
     };
 
     auto result = handlers.find(gxm_state_to_set);
